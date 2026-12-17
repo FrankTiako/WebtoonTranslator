@@ -46,7 +46,7 @@ WebtoonTranslator/
 ### 1. Clone the repository
 
 ```bash
-git clone https://github.com/YOUR_USERNAME/WebtoonTranslator.git
+git clone https://github.com/FrankTiako/WebtoonTranslator.git
 cd WebtoonTranslator
 ```
 
