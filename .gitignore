@@ -1,0 +1,47 @@
+
+# Environnement virtuel
+.venv/
+venv/
+env/
+
+# Python
+__pycache__/
+*.py[cod]
+*.pyd
+
+# Fichiers sensibles
+.env
+.env.*
+!.env.example
+
+# IDE
+.vscode/
+.idea/
+
+# Journaux et fichiers temporaires
+*.log
+temp/
+tmp/
+
+# Résultats et fichiers générés
+output/
+outputs/
+history/
+
+# Modèles OCR et caches volumineux
+models/
+.cache/
+*.onnx
+*.pdparams
+*.pdmodel
+*.pdiparams
+
+# Système
+.DS_Store
+Thumbs.db
+
+# Images générées
+results/
+
+# Configuration de l'éditeur
+.vscode/
