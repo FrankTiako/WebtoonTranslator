@@ -99,4 +99,4 @@ WebtoonTranslator is under active development. Some features and components may 
 
 ## License
 
-No license has been specified yet.
+MIT LICENCE.
