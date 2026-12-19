@@ -1,6 +1,17 @@
-
+from functools import lru_cache
 from pathlib import Path
 from PIL import ImageFont
+
+
+@lru_cache(maxsize=256)
+def _load_font(font_path, size):
+    """Charge une police une seule fois par couple (fichier, taille).
+
+    Avant, le fichier .ttf était relu depuis le disque à chaque essai de
+    taille, soit des dizaines de fois par bulle.
+    """
+
+    return ImageFont.truetype(font_path, size)
 
 
 class FontManager:
@@ -26,17 +37,11 @@ class FontManager:
                     f"Police introuvable : {path}"
                 )
 
-            return ImageFont.truetype(
-                str(path),
-                size
-            )
+            return _load_font(str(path), size)
 
         for path in self.candidates:
 
             if path.exists():
-                return ImageFont.truetype(
-                    str(path),
-                    size
-                )
+                return _load_font(str(path), size)
 
         return ImageFont.load_default()

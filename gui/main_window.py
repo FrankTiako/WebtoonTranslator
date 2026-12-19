@@ -15,7 +15,8 @@ from PySide6.QtWidgets import (
     QScrollArea,
     QStackedWidget,
     QProgressBar,
-    QSlider
+    QSlider,
+    QButtonGroup
 )
 
 from PySide6.QtCore import Qt, QSettings
@@ -42,6 +43,7 @@ class MainWindow(QMainWindow):
         self.selected_chapter_path = None
         self.selected_batch_path = None
         self.selected_output_path = None
+        self.selected_document_path = None
         self.chapter_report = {
             "successful": 0,
             "failed": 0,
@@ -57,6 +59,7 @@ class MainWindow(QMainWindow):
         self.font_size_mode = self.settings.value(
             "font_size_mode", "automatic"
         )
+        self.output_format = self.settings.value("output_format", "images")
 
         # Worker permanent pour les traductions
         self.worker = TranslationWorker(
@@ -82,6 +85,11 @@ class MainWindow(QMainWindow):
         self.worker.chapter_report_signal.connect(self.on_chapter_report)
         self.worker.batch_progress_signal.connect(self.on_batch_progress)
         self.worker.batch_finished_signal.connect(self.on_batch_finished)
+        self.worker.status_signal.connect(self.on_worker_status)
+        self.worker.document_finished_signal.connect(self.on_document_finished)
+        self.worker.cancelled_signal.connect(self.on_cancelled)
+        self.worker.task_started_signal.connect(self.on_task_started)
+        self.worker.task_ended_signal.connect(self.on_task_ended)
 
         # Création de l'interface
         self.create_interface()
@@ -136,19 +144,35 @@ class MainWindow(QMainWindow):
             "Paramètres"
         ]
 
-        for index, name in enumerate(buttons):
+        self.nav_group = QButtonGroup(self)
+        self.nav_group.setExclusive(True)
+
+        # (texte, index de page ou None si pas encore disponible)
+        items = [
+            ("Tableau de bord", 0),
+            ("Traduction", None),
+            ("Historique", None),
+            ("Paramètres", 1),
+        ]
+
+        for position, (name, page_index) in enumerate(items):
             button = QPushButton(name)
+            button.setObjectName("NavButton")
+            button.setCheckable(True)
             button.setCursor(Qt.CursorShape.PointingHandCursor)
 
-            if index == 0:
+            if page_index is not None:
                 button.clicked.connect(
-                    lambda checked=False: self.pages.setCurrentIndex(0)
+                    lambda checked=False, p=page_index: self.pages.setCurrentIndex(p)
                 )
-            elif index == 3:
-                button.clicked.connect(
-                    lambda checked=False: self.pages.setCurrentIndex(1)
-                )
+            else:
+                button.setEnabled(False)  # désactivé tant que la page n'existe pas
+
+            self.nav_group.addButton(button)
             sidebar_layout.addWidget(button)
+
+            if position == 0:
+                button.setChecked(True)
 
         sidebar_layout.addStretch()
 
@@ -340,6 +364,9 @@ class MainWindow(QMainWindow):
 
         batch_button = QPushButton("Importer plusieurs chapitres")
         batch_button.clicked.connect(self.import_batch)
+
+        document_button = QPushButton("Importer un PDF / CBZ")
+        document_button.clicked.connect(self.import_document)
         
         self.chapter_folder_label = QLabel(
             "Aucun chapitre sélectionné"
@@ -360,12 +387,36 @@ class MainWindow(QMainWindow):
         layout.addWidget(image_button)
         layout.addWidget(chapter_button)
         layout.addWidget(batch_button)
+        layout.addWidget(document_button)
+        layout.addSpacing(10)
         layout.addWidget(self.chapter_folder_label)
         layout.addWidget(self.output_button)
         layout.addWidget(self.output_folder_label)
+        format_label = QLabel("Format de sortie")
+
+        self.output_format_combo = QComboBox()
+        self.output_format_combo.addItem("Images (PNG)", "images")
+        self.output_format_combo.addItem("CBZ", "cbz")
+        self.output_format_combo.addItem("PDF", "pdf")
+        self.output_format_combo.setCurrentIndex(
+            max(0, self.output_format_combo.findData(self.output_format))
+        )
+        self.output_format_combo.currentIndexChanged.connect(
+            self.change_output_format
+        )
+
+        layout.addWidget(format_label)
+        layout.addWidget(self.output_format_combo)
         self.translate_button = QPushButton("Lancer la traduction")
         self.translate_button.clicked.connect(self.start_translation)
+        self.translate_button.setObjectName("PrimaryButton")
         layout.addWidget(self.translate_button)
+        self.stop_button = QPushButton("Arrêter la traduction")
+        self.stop_button.setObjectName("DangerButton")
+        self.stop_button.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.stop_button.clicked.connect(self.stop_translation)
+        self.stop_button.setVisible(False)
+        layout.addWidget(self.stop_button)
         self.progress_bar = QProgressBar()
         self.progress_bar.setRange(0, 100)
         self.progress_bar.setValue(0)
@@ -492,6 +543,7 @@ class MainWindow(QMainWindow):
 
         if file_path:
 
+            self.reset_selection()
             self.selected_image_path = file_path
             self.original_pixmap = QPixmap(file_path)
 
@@ -612,6 +664,31 @@ class MainWindow(QMainWindow):
                 self,
                 "Destination manquante",
                 "Veuillez choisir un dossier de destination."
+            )
+            return
+
+        # Mode document (PDF / CBZ)
+        if self.selected_document_path:
+
+            self.translate_button.setEnabled(False)
+            self.translate_button.setText("Préparation du document...")
+
+            self.progress_bar.setValue(0)
+            self.progress_bar.setMaximum(1)
+            self.progress_bar.setVisible(True)
+
+            self.chapter_report = {
+                "successful": 0,
+                "failed": 0,
+                "details": ""
+            }
+
+            self.worker.submit_document(
+                self.selected_document_path,
+                source_language,
+                target_language,
+                self.selected_output_path,
+                self.output_format
             )
             return
 
@@ -837,6 +914,7 @@ class MainWindow(QMainWindow):
 
     def on_translation_error(self, error):
 
+        self.progress_bar.setVisible(False)
         QMessageBox.critical(
             self,
             "Erreur de traduction",
@@ -856,6 +934,7 @@ class MainWindow(QMainWindow):
         )
 
         if folder_path:
+            self.reset_selection()
             self.selected_chapter_path = folder_path
 
             self.chapter_folder_label.setText(
@@ -872,10 +951,80 @@ class MainWindow(QMainWindow):
         )
 
         if folder_path:
+            self.reset_selection()
             self.selected_batch_path = folder_path
-            self.selected_chapter_path = None
-            self.selected_image_path = None
 
             self.chapter_folder_label.setText(
                 f"Lot de chapitres : {folder_path}"
             )
+
+    def reset_selection(self):
+        self.selected_image_path = None
+        self.selected_chapter_path = None
+        self.selected_batch_path = None
+        self.selected_document_path = None
+
+    def import_document(self):
+        file_path, _ = QFileDialog.getOpenFileName(
+            self,
+            "Sélectionner un PDF ou un CBZ",
+            "",
+            "Documents (*.pdf *.cbz *.zip)"
+        )
+
+        if file_path:
+            self.reset_selection()
+            self.selected_document_path = file_path
+            self.chapter_folder_label.setText(f"Document : {file_path}")
+
+    def change_output_format(self, index):
+        self.output_format = self.output_format_combo.itemData(index)
+        self.settings.setValue("output_format", self.output_format)
+
+    def on_worker_status(self, message):
+        self.translate_button.setText(message)
+
+    def on_document_finished(self, exported_path, last_image):
+        self.translate_button.setEnabled(True)
+        self.translate_button.setText("Lancer la traduction")
+        self.progress_bar.setVisible(False)
+
+        report = self.chapter_report
+
+        message = (
+            "Document terminé !\n\n"
+            f"Pages réussies : {report['successful']}\n"
+            f"Pages échouées : {report['failed']}\n\n"
+            f"Résultat : {exported_path}"
+        )
+
+        if report["failed"] > 0:
+            message += (
+                "\n\nLes pages échouées sont conservées en version "
+                f"originale.\n{report['details']}"
+            )
+
+        QMessageBox.information(self, "Bilan du document", message)
+
+        if last_image and Path(last_image).exists():
+            self.on_translation_finished_preview(last_image)
+
+    def stop_translation(self):
+        self.stop_button.setEnabled(False)
+        self.stop_button.setText("Arrêt en cours...")
+        self.translate_button.setText("Arrêt en cours...")
+        self.worker.cancel()
+
+    def on_task_started(self):
+        self.stop_button.setText("Arrêter la traduction")
+        self.stop_button.setEnabled(True)
+        self.stop_button.setVisible(True)
+
+    def on_task_ended(self):
+        self.stop_button.setVisible(False)
+
+    def on_cancelled(self, message):
+        self.progress_bar.setVisible(False)
+        self.translate_button.setText("Lancer la traduction")
+        self.translate_button.setEnabled(True)
+        QMessageBox.information(self, "Traduction arrêtée", message)

@@ -521,11 +521,11 @@ class GeminiTranslator:
     1. Traduis chaque groupe indépendamment, sans fusionner
        plusieurs groupes.
 
-    2. Privilégie un allemand naturel, fluide et idiomatique,
+    2. Privilégie un {target_language} naturel, fluide et idiomatique,
        avec une excellente maîtrise grammaticale et lexicale.
 
     3. Ne traduis jamais mot à mot lorsqu'une formulation
-       allemande plus naturelle permet de préserver le sens.
+       {target_language} plus naturelle permet de préserver le sens.
 
     4. Privilégie la qualité linguistique à la brièveté.
        Une traduction peut être légèrement plus longue
@@ -533,7 +533,7 @@ class GeminiTranslator:
 
     5. Respecte les expressions idiomatiques, les nuances,
        les émotions et les intentions des personnages.
-       Utilise des équivalents allemands naturels.
+       Utilise des équivalents {target_language} naturels.
 
     6. Analyse le contexte pour comprendre les expressions
        ambiguës et éviter les contresens.
@@ -554,7 +554,7 @@ class GeminiTranslator:
 
     11. Conserve exactement les identifiants des groupes.
 
-    12. Retourne une traduction allemande correcte,
+    12. Retourne une traduction {target_language} correcte,
         naturelle et directement utilisable dans un Webtoon.
 
     13. Retourne uniquement le JSON demandé, sans commentaire.
@@ -572,7 +572,7 @@ class GeminiTranslator:
             "translations": [
                 {{
                     "group_id": 0,
-                    "text": "Traduction allemande"
+                    "text": "Traduction {target_language}"
                 }}
             ]
         }}

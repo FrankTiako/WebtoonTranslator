@@ -1,4 +1,4 @@
-
+import numpy as np
 from PIL import Image, ImageDraw
 
 from typesetting.font_manager import FontManager
@@ -6,10 +6,20 @@ from typesetting.font_manager import FontManager
 
 class TextRenderer:
 
-    def __init__(self, font_path=None, font_size=20, font_size_mode="automatic"):
+    def __init__(
+        self,
+        font_path=None,
+        font_size=20,
+        font_size_mode="automatic",
+        png_compress_level=3
+    ):
         self.font_manager = FontManager(font_path)
         self.font_size = font_size
         self.font_size_mode = font_size_mode
+
+        # 0 = le plus rapide / fichier le plus gros, 9 = le plus lent.
+        # Le défaut de Pillow (6) est lent sur les longues bandes.
+        self.png_compress_level = png_compress_level
 
     def wrap_text(self, text, font, max_width, draw):
 
@@ -47,6 +57,15 @@ class TextRenderer:
 
         return lines
 
+    @staticmethod
+    def _as_rgb_image(source):
+        """Accepte un chemin ou une image Pillow déjà chargée."""
+
+        if isinstance(source, Image.Image):
+            return source if source.mode == "RGB" else source.convert("RGB")
+
+        return Image.open(source).convert("RGB")
+
     def detect_text_color(self, image, bounds):
         if image is None:
             return (0, 0, 0)
@@ -60,39 +79,110 @@ class TextRenderer:
             min(image.height, y_max)
         )).convert("RGB")
 
-        pixels = list(crop.getdata())
+        pixels = np.asarray(crop, dtype=np.int32).reshape(-1, 3)
 
-        if not pixels:
+        if pixels.size == 0:
             return (0, 0, 0)
 
-        from collections import Counter
-        from statistics import median
+        # Les grandes zones sont échantillonnées : la couleur dominante
+        # ne change pas, le calcul est beaucoup plus court.
+        step = max(1, len(pixels) // 200_000)
+        pixels = pixels[::step]
 
-        # Estimer la couleur dominante de l'arrière-plan
-        background = (
-            median([p[0] for p in pixels]),
-            median([p[1] for p in pixels]),
-            median([p[2] for p in pixels])
-        )
+        # Estimer la couleur du fond (médiane de chaque canal)
+        background = np.median(pixels, axis=0)
 
         # Isoler les pixels suffisamment différents du fond
-        candidates = []
+        distances = np.sqrt(((pixels - background) ** 2).sum(axis=1))
+        candidates = pixels[distances > 60]
 
-        for color in pixels:
-            distance = sum(
-                (color[i] - background[i]) ** 2
-                for i in range(3)
-            ) ** 0.5
-
-            if distance > 60:
-                candidates.append(
-                    tuple((channel // 16) * 16 for channel in color)
-                )
-
-        if not candidates:
+        if len(candidates) == 0:
             return (0, 0, 0)
 
-        return Counter(candidates).most_common(1)[0][0]
+        quantized = (candidates // 16) * 16
+
+        packed = (
+            (quantized[:, 0] << 16)
+            | (quantized[:, 1] << 8)
+            | quantized[:, 2]
+        )
+
+        values, counts = np.unique(packed, return_counts=True)
+        best = int(values[counts.argmax()])
+
+        return (
+            (best >> 16) & 255,
+            (best >> 8) & 255,
+            best & 255
+        )
+
+    def fit_text(
+        self,
+        text,
+        draw,
+        box_width,
+        box_height,
+        start_size,
+        min_size
+    ):
+        """Cherche la plus grande police dont le texte tient dans la zone.
+
+        Recherche dichotomique : environ 8 essais au lieu de tester
+        toutes les tailles une par une (jusqu'à plusieurs centaines).
+        Retourne (police, lignes) ou (None, None) si rien ne tient.
+        """
+
+        def attempt(size):
+
+            font = self.font_manager.get_font(size)
+
+            lines = self.wrap_text(text, font, box_width, draw)
+
+            line_bbox = draw.textbbox((0, 0), "Ag", font=font)
+            line_height = (line_bbox[3] - line_bbox[1]) + 2
+
+            total_height = len(lines) * line_height
+
+            max_line_width = 0
+
+            for line in lines:
+                bbox = draw.textbbox((0, 0), line, font=font)
+                max_line_width = max(max_line_width, bbox[2] - bbox[0])
+
+            fits = (
+                total_height <= box_height
+                and max_line_width <= box_width
+            )
+
+            return fits, font, lines
+
+        if start_size < min_size:
+            return None, None
+
+        # Cas fréquent : la taille de départ convient déjà
+        fits, font, lines = attempt(start_size)
+
+        if fits:
+            return font, lines
+
+        best = None
+        low, high = min_size, start_size - 1
+
+        while low <= high:
+
+            middle = (low + high) // 2
+            fits, font, lines = attempt(middle)
+
+            if fits:
+                best = (font, lines)
+                low = middle + 1
+            else:
+                high = middle - 1
+
+        if best is None:
+            return None, None
+
+        return best
 
     def render(
         self,
@@ -104,7 +194,7 @@ class TextRenderer:
         original_image_path=None
     ):
 
-        image = Image.open(image_path).convert("RGB")
+        image = self._as_rgb_image(image_path)
 
         draw = ImageDraw.Draw(image)
 
@@ -116,10 +206,8 @@ class TextRenderer:
 
         original_image = None
 
-        if original_image_path:
-            original_image = Image.open(
-                original_image_path
-            ).convert("RGB")
+        if original_image_path is not None:
+            original_image = self._as_rgb_image(original_image_path)
 
         for item in items:
 
@@ -213,59 +301,14 @@ class TextRenderer:
                     int(box_height * 1.0)
                 )
 
-            selected_font = None
-            selected_lines = None
-
-            while font_size >= min_font_size:
-
-                font = self.font_manager.get_font(
-                    font_size
-                )
-
-                lines = self.wrap_text(
-                    text,
-                    font,
-                    box_width,
-                    draw
-                )
-
-                line_bbox = draw.textbbox(
-                    (0, 0),
-                    "Ag",
-                    font=font
-                )
-
-                line_height = (
-                    line_bbox[3] - line_bbox[1]
-                ) + 2
-
-                total_height = (
-                    len(lines) * line_height
-                )
-
-                line_widths = []
-
-                for line in lines:
-                    bbox = draw.textbbox(
-                        (0, 0),
-                        line,
-                        font=font
-                    )
-
-                    line_widths.append(bbox[2] - bbox[0])
-
-                max_line_width = max(line_widths, default=0)
-
-                if (
-                    total_height <= box_height
-                    and max_line_width <= box_width
-                ):
-
-                    selected_font = font
-                    selected_lines = lines
-                    break
-
-                font_size -= 1
+            selected_font, selected_lines = self.fit_text(
+                text,
+                draw,
+                box_width,
+                box_height,
+                font_size,
+                min_font_size
+            )
 
             if selected_font is None:
                 print(
@@ -321,7 +364,10 @@ class TextRenderer:
 
             rendered_count += 1
 
-        image.save(output_path)
+        image.save(
+            output_path,
+            compress_level=self.png_compress_level
+        )
 
         print(
             f"{rendered_count} texte(s) inséré(s)."
