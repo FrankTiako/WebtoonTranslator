@@ -417,6 +417,274 @@ class GeminiTranslator:
 
     
     
+    # ------------------------------------------------------------------
+    # Traduction d'une PAGE ENTIÈRE en une seule requête IA
+    # (regroupement linguistique + traduction dans le même appel)
+    # ------------------------------------------------------------------
+
+    def _build_page_prompt(
+        self,
+        ordered_items,
+        image_size,
+        context,
+        source_language,
+        target_language
+    ):
+
+        width, height = image_size if image_size else (None, None)
+
+        rows = []
+
+        for item in ordered_items:
+
+            geometry = item.get("geometry", {})
+            center_x = geometry.get("center_x", 0)
+            center_y = geometry.get("center_y", 0)
+
+            if width and height:
+                center_x = round(center_x * 100 / width)
+                center_y = round(center_y * 100 / height)
+            else:
+                center_x = round(center_x)
+                center_y = round(center_y)
+
+            rows.append([
+                item["id"],
+                item.get("original_text", "").strip(),
+                center_x,
+                center_y,
+                item.get("group_id", 0),
+                item.get("category", "other")
+            ])
+
+        # JSON compact : moins de jetons envoyés = moins cher
+        data = json.dumps(
+            rows,
+            ensure_ascii=False,
+            separators=(",", ":")
+        )
+
+        context_line = f"\nScene context: {context}\n" if context else ""
+
+        return f"""You are a professional webtoon/manga translator.
+
+Below are the OCR fragments of ONE page, in reading order, as rows:
+[id, text, x%, y%, spatial_group, category_hint]
+(x%, y% = centre of the fragment as a percentage of the page;
+category_hint comes from simple heuristics, "other" means unknown.)
+{context_line}
+Do BOTH tasks in a single answer.
+
+TASK 1 - GROUPING
+Group the fragments that belong to the same sentence or the same speech
+bubble (a sentence cut into several OCR lines). Different bubbles,
+different speakers, separate narration boxes and sound effects must stay
+in separate groups. Fragments with the same spatial_group are usually
+(not always) related. When in doubt, keep fragments separate.
+
+TASK 2 - TRANSLATION
+Translate each group from {source_language} to {target_language}.
+- Natural, fluent, idiomatic {target_language}; never word for word.
+- Match the register and emotion of the character; keep punctuation and tone.
+- Sound effects: a short, expressive equivalent.
+- The OCR may contain mistakes: fix obvious ones, keep proper names.
+- Do not add or remove information. Keep it short enough to fit a bubble.
+
+RULES
+- Every id must appear in exactly one group; never invent an id.
+- Answer with JSON only, no comment, no Markdown.
+
+FRAGMENTS:
+{data}
+
+ANSWER FORMAT:
+{{"groups":[{{"ids":[1,2],"text":"translation of the group"}}]}}"""
+
+    def _request_page(
+        self,
+        ordered_items,
+        image_size,
+        context,
+        source_language,
+        target_language
+    ):
+        """Un appel IA. Retourne (groupes valides, identifiants manquants)."""
+
+        prompt = self._build_page_prompt(
+            ordered_items,
+            image_size,
+            context,
+            source_language,
+            target_language
+        )
+
+        expected_ids = {item["id"] for item in ordered_items}
+
+        last_error = None
+
+        # Une seule nouvelle tentative si le JSON est inutilisable
+        for attempt in range(2):
+
+            response_text = self.ai_manager.generate(
+                prompt,
+                temperature=0.2,
+                json_mode=True
+            )
+
+            try:
+
+                result = json.loads(response_text)
+                raw_groups = result["groups"]
+
+                if not isinstance(raw_groups, list):
+                    raise ValueError("Format de groupes invalide.")
+
+                groups = []
+                seen = set()
+
+                for entry in raw_groups:
+
+                    text = entry["text"]
+
+                    if not isinstance(text, str) or not text.strip():
+                        continue
+
+                    # On garde uniquement les identifiants connus,
+                    # et une seule fois chacun
+                    ids = []
+
+                    for item_id in entry["ids"]:
+
+                        if item_id in expected_ids and item_id not in seen:
+                            seen.add(item_id)
+                            ids.append(item_id)
+
+                    if ids:
+                        groups.append({"ids": ids, "text": text.strip()})
+
+                if not groups:
+                    raise ValueError("Aucune traduction exploitable.")
+
+                return groups, sorted(expected_ids - seen)
+
+            except (ValueError, KeyError, TypeError) as error:
+
+                last_error = error
+
+                print(
+                    f"Réponse de page invalide (essai {attempt + 1}/2) : "
+                    f"{error}",
+                    flush=True
+                )
+
+        raise ValueError(
+            f"Réponse de traduction de page invalide : {last_error}"
+        )
+
+    def translate_page(
+        self,
+        items,
+        context=None,
+        source_language="English",
+        target_language="German",
+        image_size=None
+    ):
+        """Traduit toute une page avec UNE requête IA.
+
+        Le regroupement linguistique et la traduction sont demandés
+        ensemble. Chaque item reçoit linguistic_group_id,
+        group_translated_text et translated_text, comme avec
+        group_linguistically() + translate_items().
+
+        Une deuxième requête n'a lieu que dans les cas rares où l'IA
+        oublie des fragments ou renvoie un JSON inutilisable.
+        """
+
+        if not items:
+            return []
+
+        translated_items = [item.copy() for item in items]
+
+        ordered_items = sorted(
+            translated_items,
+            key=lambda item: item.get("reading_order", item.get("id", 0))
+        )
+
+        items_by_id = {item["id"]: item for item in ordered_items}
+
+        print(
+            f"Traduction de la page : {len(ordered_items)} fragment(s), "
+            "1 requête.",
+            flush=True
+        )
+
+        groups, missing = self._request_page(
+            ordered_items,
+            image_size,
+            context,
+            source_language,
+            target_language
+        )
+
+        # Fragments oubliés par l'IA : un seul rattrapage, limité à eux
+        if missing:
+
+            print(
+                f"{len(missing)} fragment(s) oublié(s), requête de "
+                "rattrapage...",
+                flush=True
+            )
+
+            try:
+                extra_groups, missing = self._request_page(
+                    [items_by_id[item_id] for item_id in missing],
+                    image_size,
+                    context,
+                    source_language,
+                    target_language
+                )
+                groups.extend(extra_groups)
+
+            except (ValueError, RuntimeError) as error:
+                print(f"Rattrapage impossible : {error}", flush=True)
+
+        # Dernier filet de sécurité : le texte original est conservé,
+        # la page reste cohérente et aucun fragment n'est perdu
+        for item_id in missing:
+            groups.append({
+                "ids": [item_id],
+                "text": items_by_id[item_id].get("original_text", "")
+            })
+
+        # Répartir les traductions dans les fragments OCR
+        for group_id, group in enumerate(groups):
+
+            group_items = sorted(
+                (items_by_id[item_id] for item_id in group["ids"]),
+                key=lambda item: item.get(
+                    "reading_order",
+                    item.get("id", 0)
+                )
+            )
+
+            for item in group_items:
+                item["linguistic_group_id"] = group_id
+                item["group_translated_text"] = group["text"]
+                item["translated_text"] = ""
+                item["status"] = "translated"
+
+            # La traduction complète reste dans le premier fragment
+            group_items[0]["translated_text"] = group["text"]
+
+        print(
+            f"Page traduite : {len(groups)} groupe(s) en "
+            "une requête.",
+            flush=True
+        )
+
+        return translated_items
+
+
     def translate_items(
         self,
         items,

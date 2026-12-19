@@ -6,6 +6,7 @@ from PySide6.QtWidgets import (
     QWidget,
     QHBoxLayout,
     QVBoxLayout,
+    QGridLayout,
     QFrame,
     QLabel,
     QPushButton,
@@ -19,13 +20,31 @@ from PySide6.QtWidgets import (
     QButtonGroup
 )
 
-from PySide6.QtCore import Qt, QSettings
-from PySide6.QtGui import QPixmap, QFontDatabase
+from PySide6.QtCore import Qt, QSettings, QTimer
+from PySide6.QtGui import QPixmap
 
-from gui.styles import DARK_THEME
+from gui.styles import (
+    THEMES,
+    DEFAULT_THEME,
+    build_stylesheet,
+    swatch_stylesheet,
+    theme_names
+)
 from gui.workers import TranslationWorker
 from gui.providers_panel import ProvidersPanel
 
+
+# (nom affiché, nom envoyé à l'IA)
+LANGUAGES = [
+    ("Anglais", "English"),
+    ("Français", "French"),
+    ("Allemand", "German"),
+    ("Japonais", "Japanese"),
+    ("Coréen", "Korean"),
+    ("Chinois", "Chinese"),
+    ("Espagnol", "Spanish"),
+    ("Italien", "Italian"),
+]
 
 
 class MainWindow(QMainWindow):
@@ -34,10 +53,8 @@ class MainWindow(QMainWindow):
         super().__init__()
 
         self.setWindowTitle("Webtoon Translator")
-        self.resize(1250, 800)
-        self.setMinimumSize(1000, 650)
-
-        self.setStyleSheet(DARK_THEME)
+        self.resize(1380, 860)
+        self.setMinimumSize(1100, 680)
 
         self.selected_image_path = None
         self.original_pixmap = None
@@ -61,6 +78,22 @@ class MainWindow(QMainWindow):
             "font_size_mode", "automatic"
         )
         self.output_format = self.settings.value("output_format", "images")
+
+        # Apparence
+        self.theme_name = self.settings.value("theme", DEFAULT_THEME)
+        self.sidebar_collapsed = str(
+            self.settings.value("sidebar_collapsed", False)
+        ).lower() in ("true", "1")
+        self.preview_mode = self.settings.value("preview_mode", "compare")
+        self.translated_pixmap = None
+
+        # Redimensionne les aperçus avec un léger délai (fluidité)
+        self.preview_timer = QTimer(self)
+        self.preview_timer.setSingleShot(True)
+        self.preview_timer.setInterval(120)
+        self.preview_timer.timeout.connect(self.refresh_previews)
+
+        self.setStyleSheet(build_stylesheet(self.theme_name))
 
         # Worker permanent pour les traductions
         self.worker = TranslationWorker(
@@ -104,6 +137,95 @@ class MainWindow(QMainWindow):
 
 
 
+    # ------------------------------------------------------------------
+    # Thème
+    # ------------------------------------------------------------------
+
+    def apply_theme(self, name, save=True):
+
+        if name not in THEMES:
+            name = DEFAULT_THEME
+
+        self.theme_name = name
+        self.setStyleSheet(build_stylesheet(name))
+
+        if save:
+            self.settings.setValue("theme", name)
+
+        buttons = getattr(self, "theme_buttons", None)
+
+        if buttons:
+            for key, button in buttons.items():
+                button.setChecked(key == name)
+                button.setStyleSheet(swatch_stylesheet(key, key == name))
+
+
+
+    # ------------------------------------------------------------------
+    # Construction de l'interface
+    # ------------------------------------------------------------------
+
+    def make_card(self, title, step=None, accent=False):
+        """Crée une carte avec un titre. Retourne (carte, layout du contenu)."""
+
+        card = QFrame()
+        card.setObjectName("CardAccent" if accent else "Card")
+
+        layout = QVBoxLayout(card)
+        layout.setContentsMargins(20, 18, 20, 20)
+        layout.setSpacing(12)
+
+        header = QHBoxLayout()
+        header.setSpacing(10)
+
+        if step is not None:
+            badge = QLabel(str(step))
+            badge.setObjectName("StepBadge")
+            badge.setFixedSize(26, 26)
+            badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            header.addWidget(badge)
+
+        card_title = QLabel(title.upper())
+        card_title.setObjectName("CardTitle")
+        header.addWidget(card_title)
+        header.addStretch()
+
+        layout.addLayout(header)
+
+        return card, layout
+
+    def make_segments(self, entries, current, on_change):
+        """Boutons segmentés (un seul actif). entries = [(texte, valeur)]."""
+
+        row = QHBoxLayout()
+        row.setSpacing(0)
+
+        group = QButtonGroup(self)
+        group.setExclusive(True)
+
+        for position, (text, value) in enumerate(entries):
+
+            button = QPushButton(text)
+            button.setObjectName("Segment")
+            button.setCheckable(True)
+            button.setCursor(Qt.CursorShape.PointingHandCursor)
+
+            if position == 0:
+                button.setProperty("position", "first")
+            elif position == len(entries) - 1:
+                button.setProperty("position", "last")
+
+            button.setProperty("value", value)
+            button.setChecked(value == current)
+            button.clicked.connect(
+                lambda checked=False, v=value: on_change(v)
+            )
+
+            group.addButton(button)
+            row.addWidget(button)
+
+        return row, group
+
     def create_interface(self):
 
         central_widget = QWidget()
@@ -121,44 +243,76 @@ class MainWindow(QMainWindow):
         self.create_dashboard()
         self.create_settings_page()
 
+        self.set_sidebar_collapsed(self.sidebar_collapsed, save=False)
+        self.set_preview_mode(self.preview_mode, save=False)
+
+        # Applique le thème une fois tous les widgets créés
+        self.apply_theme(self.theme_name, save=False)
+
 
 
     def create_sidebar(self, main_layout):
 
-        sidebar = QFrame()
-        sidebar.setObjectName("Sidebar")
-        sidebar.setFixedWidth(230)
+        self.sidebar = QFrame()
+        self.sidebar.setObjectName("Sidebar")
 
-        sidebar_layout = QVBoxLayout(sidebar)
-        sidebar_layout.setContentsMargins(20, 30, 20, 20)
-        sidebar_layout.setSpacing(15)
+        layout = QVBoxLayout(self.sidebar)
+        layout.setContentsMargins(14, 22, 14, 14)
+        layout.setSpacing(8)
 
-        title = QLabel("WEBTOON\nTRANSLATOR")
+        # Logo + titre
+        brand = QHBoxLayout()
+        brand.setSpacing(12)
+
+        logo = QLabel("訳")
+        logo.setObjectName("Logo")
+        logo.setFixedSize(46, 46)
+        logo.setAlignment(Qt.AlignmentFlag.AlignCenter)
+
+        self.sidebar_titles = QWidget()
+        titles = QVBoxLayout(self.sidebar_titles)
+        titles.setContentsMargins(0, 0, 0, 0)
+        titles.setSpacing(0)
+
+        title = QLabel("WEBTOON")
         title.setObjectName("AppTitle")
 
-        sidebar_layout.addWidget(title)
-        sidebar_layout.addSpacing(30)
+        title_accent = QLabel("TRANSLATOR")
+        title_accent.setObjectName("AppTitleAccent")
 
-        buttons = [
-            "Tableau de bord",
-            "Traduction",
-            "Historique",
-            "Paramètres"
+        titles.addWidget(title)
+        titles.addWidget(title_accent)
+
+        brand.addWidget(logo)
+        brand.addWidget(self.sidebar_titles)
+        brand.addStretch()
+
+        layout.addLayout(brand)
+        layout.addSpacing(6)
+
+        bar = QFrame()
+        bar.setObjectName("AccentBar")
+        bar.setFixedHeight(6)
+        layout.addWidget(bar)
+
+        layout.addSpacing(18)
+
+        # Navigation : (symbole, texte, index de page ou None)
+        items = [
+            ("⌂", "Tableau de bord", 0),
+            ("✎", "Traduction", None),
+            ("⟲", "Historique", None),
+            ("⚙", "Paramètres", 1),
         ]
 
         self.nav_group = QButtonGroup(self)
         self.nav_group.setExclusive(True)
 
-        # (texte, index de page ou None si pas encore disponible)
-        items = [
-            ("Tableau de bord", 0),
-            ("Traduction", None),
-            ("Historique", None),
-            ("Paramètres", 1),
-        ]
+        self.nav_buttons = []
 
-        for position, (name, page_index) in enumerate(items):
-            button = QPushButton(name)
+        for position, (glyph, name, page_index) in enumerate(items):
+
+            button = QPushButton()
             button.setObjectName("NavButton")
             button.setCheckable(True)
             button.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -168,82 +322,504 @@ class MainWindow(QMainWindow):
                     lambda checked=False, p=page_index: self.pages.setCurrentIndex(p)
                 )
             else:
-                button.setEnabled(False)  # désactivé tant que la page n'existe pas
+                # Désactivé tant que la page n'existe pas
+                button.setEnabled(False)
 
             self.nav_group.addButton(button)
-            sidebar_layout.addWidget(button)
+            layout.addWidget(button)
+
+            self.nav_buttons.append((button, glyph, name))
 
             if position == 0:
                 button.setChecked(True)
 
-        sidebar_layout.addStretch()
+        layout.addStretch()
 
-        version = QLabel("Version 1.0.0")
-        version.setStyleSheet("color: #777D8C;")
+        self.version_label = QLabel("Version 1.0.0")
+        self.version_label.setObjectName("Muted")
+        layout.addWidget(self.version_label)
 
-        sidebar_layout.addWidget(version)
+        self.collapse_button = QPushButton()
+        self.collapse_button.setObjectName("IconButton")
+        self.collapse_button.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.collapse_button.clicked.connect(
+            lambda: self.set_sidebar_collapsed(not self.sidebar_collapsed)
+        )
+        layout.addWidget(self.collapse_button)
 
-        main_layout.addWidget(sidebar)
+        main_layout.addWidget(self.sidebar)
+
+    def set_sidebar_collapsed(self, collapsed, save=True):
+
+        self.sidebar_collapsed = bool(collapsed)
+
+        self.sidebar.setFixedWidth(82 if collapsed else 244)
+        self.sidebar_titles.setVisible(not collapsed)
+        self.version_label.setVisible(not collapsed)
+
+        for button, glyph, name in self.nav_buttons:
+
+            button.setText(glyph if collapsed else f"{glyph}   {name}")
+            button.setToolTip(name if collapsed else "")
+
+        self.collapse_button.setText("»" if collapsed else "«  Réduire")
+        self.collapse_button.setToolTip(
+            "Agrandir la barre latérale" if collapsed
+            else "Réduire la barre latérale"
+        )
+
+        if save:
+            self.settings.setValue("sidebar_collapsed", self.sidebar_collapsed)
+
+        self.preview_timer.start()
 
 
 
     def create_dashboard(self):
 
         content = QWidget()
-        content_layout = QVBoxLayout(content)
+        root = QVBoxLayout(content)
 
-        content_layout.setContentsMargins(40, 35, 40, 35)
-        content_layout.setSpacing(25)
+        root.setContentsMargins(36, 30, 36, 30)
+        root.setSpacing(22)
 
-        heading = QLabel("Tableau de bord")
+        # En-tête
+        header = QHBoxLayout()
+
+        titles = QVBoxLayout()
+        titles.setSpacing(2)
+
+        heading = QLabel("TABLEAU DE BORD")
         heading.setObjectName("SectionTitle")
 
         description = QLabel(
             "Traduisez vos Webtoons grâce à l'intelligence artificielle."
         )
+        description.setObjectName("Muted")
 
-        content_layout.addWidget(heading)
-        content_layout.addWidget(description)
+        titles.addWidget(heading)
+        titles.addWidget(description)
 
-        content_layout.addSpacing(20)
+        chip = QLabel("⚡  1 requête IA par page")
+        chip.setObjectName("Chip")
+        chip.setToolTip(
+            "Le regroupement des textes et la traduction se font dans "
+            "une seule requête par page, pour réduire les coûts."
+        )
 
-        self.create_import_section(content_layout)
-        self.create_language_section(content_layout)
+        header.addLayout(titles)
+        header.addStretch()
+        header.addWidget(chip, alignment=Qt.AlignmentFlag.AlignTop)
 
-        self.create_preview_section(content_layout)
+        root.addLayout(header)
 
-        content_layout.addStretch()
+        # Corps : réglages à gauche, aperçu à droite
+        body = QHBoxLayout()
+        body.setSpacing(22)
+
+        left_widget = QWidget()
+        left_widget.setFixedWidth(410)
+
+        left = QVBoxLayout(left_widget)
+        left.setContentsMargins(0, 0, 0, 0)
+        left.setSpacing(16)
+
+        self.create_import_section(left)
+        self.create_language_section(left)
+        self.create_output_section(left)
+        self.create_action_section(left)
+        left.addStretch()
+
+        body.addWidget(left_widget, alignment=Qt.AlignmentFlag.AlignTop)
+
+        self.create_preview_section(body)
+
+        root.addLayout(body, 1)
 
         scroll_area = QScrollArea()
         scroll_area.setWidgetResizable(True)
         scroll_area.setFrameShape(QFrame.Shape.NoFrame)
-
         scroll_area.setWidget(content)
 
         self.pages.addWidget(scroll_area)
 
 
 
+    def create_import_section(self, layout):
+
+        card, body = self.make_card("Importer", step=1)
+
+        grid = QGridLayout()
+        grid.setSpacing(10)
+
+        entries = [
+            ("Image", self.import_image,
+             "Traduire une seule image"),
+            ("Chapitre", self.import_chapter,
+             "Traduire toutes les images d'un dossier"),
+            ("Plusieurs chapitres", self.import_batch,
+             "Traduire un dossier contenant plusieurs chapitres"),
+            ("PDF / CBZ", self.import_document,
+             "Importer un ou plusieurs fichiers PDF / CBZ"),
+        ]
+
+        for index, (text, handler, tip) in enumerate(entries):
+
+            button = QPushButton(text)
+            button.setObjectName("ImportButton")
+            button.setToolTip(tip)
+            button.setCursor(Qt.CursorShape.PointingHandCursor)
+            button.clicked.connect(handler)
+
+            grid.addWidget(button, index // 2, index % 2)
+
+        body.addLayout(grid)
+
+        self.chapter_folder_label = QLabel("Aucune sélection")
+        self.chapter_folder_label.setObjectName("Selection")
+        self.chapter_folder_label.setWordWrap(True)
+
+        body.addWidget(self.chapter_folder_label)
+
+        layout.addWidget(card)
+
+
+
+    def create_language_section(self, layout):
+
+        card, body = self.make_card("Langues", step=2)
+
+        row = QHBoxLayout()
+        row.setSpacing(10)
+
+        self.source_language = QComboBox()
+        self.target_language = QComboBox()
+
+        for combo in (self.source_language, self.target_language):
+            for label, value in LANGUAGES:
+                combo.addItem(label, value)
+
+        self.source_language.setCurrentIndex(
+            self.source_language.findData("English")
+        )
+        self.target_language.setCurrentIndex(
+            self.target_language.findData("German")
+        )
+
+        source_column = QVBoxLayout()
+        source_column.setSpacing(4)
+
+        source_label = QLabel("LANGUE SOURCE")
+        source_label.setObjectName("FieldLabel")
+
+        source_column.addWidget(source_label)
+        source_column.addWidget(self.source_language)
+
+        target_column = QVBoxLayout()
+        target_column.setSpacing(4)
+
+        target_label = QLabel("LANGUE CIBLE")
+        target_label.setObjectName("FieldLabel")
+
+        target_column.addWidget(target_label)
+        target_column.addWidget(self.target_language)
+
+        swap_button = QPushButton("⇄")
+        swap_button.setObjectName("SwapButton")
+        swap_button.setFixedSize(34, 34)
+        swap_button.setToolTip("Inverser les langues")
+        swap_button.setCursor(Qt.CursorShape.PointingHandCursor)
+        swap_button.clicked.connect(self.swap_languages)
+
+        row.addLayout(source_column, 1)
+        row.addWidget(swap_button, alignment=Qt.AlignmentFlag.AlignBottom)
+        row.addLayout(target_column, 1)
+
+        body.addLayout(row)
+
+        layout.addWidget(card)
+
+    def swap_languages(self):
+
+        source = self.source_language.currentData()
+        target = self.target_language.currentData()
+
+        self.source_language.setCurrentIndex(
+            self.source_language.findData(target)
+        )
+        self.target_language.setCurrentIndex(
+            self.target_language.findData(source)
+        )
+
+
+
+    def create_output_section(self, layout):
+
+        card, body = self.make_card("Sortie", step=3)
+
+        self.output_button = QPushButton("Choisir le dossier de destination")
+        self.output_button.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.output_button.clicked.connect(self.select_output_folder)
+
+        self.output_folder_label = QLabel(
+            "Aucun dossier de destination sélectionné"
+        )
+        self.output_folder_label.setObjectName("Selection")
+        self.output_folder_label.setWordWrap(True)
+
+        format_label = QLabel("FORMAT DE SORTIE")
+        format_label.setObjectName("FieldLabel")
+
+        segments, self.format_group = self.make_segments(
+            [("Images PNG", "images"), ("CBZ", "cbz"), ("PDF", "pdf")],
+            self.output_format,
+            self.change_output_format
+        )
+
+        body.addWidget(self.output_button)
+        body.addWidget(self.output_folder_label)
+        body.addSpacing(4)
+        body.addWidget(format_label)
+        body.addLayout(segments)
+
+        layout.addWidget(card)
+
+
+
+    def create_action_section(self, layout):
+
+        self.translate_button = QPushButton("Lancer la traduction")
+        self.translate_button.setObjectName("PrimaryButton")
+        self.translate_button.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.translate_button.clicked.connect(self.start_translation)
+
+        self.stop_button = QPushButton("Arrêter la traduction")
+        self.stop_button.setObjectName("DangerButton")
+        self.stop_button.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.stop_button.clicked.connect(self.stop_translation)
+        self.stop_button.setVisible(False)
+
+        self.progress_bar = QProgressBar()
+        self.progress_bar.setRange(0, 100)
+        self.progress_bar.setValue(0)
+        self.progress_bar.setTextVisible(False)
+        self.progress_bar.setVisible(False)
+
+        layout.addWidget(self.translate_button)
+        layout.addWidget(self.stop_button)
+        layout.addWidget(self.progress_bar)
+
+
+
+    def create_preview_section(self, layout):
+
+        card, body = self.make_card("Aperçu", accent=True)
+        card.setMinimumHeight(560)
+
+        # Sélecteur de vue, à droite du titre
+        segments, self.preview_group = self.make_segments(
+            [
+                ("Original", "original"),
+                ("Traduit", "translated"),
+                ("Comparer", "compare"),
+            ],
+            self.preview_mode,
+            self.set_preview_mode
+        )
+
+        header_row = body.itemAt(0).layout()
+        header_row.addLayout(segments)
+
+        self.original_preview = QLabel()
+        self.original_preview.setObjectName("Preview")
+        self.original_preview.setAlignment(Qt.AlignmentFlag.AlignCenter)
+
+        self.translated_preview = QLabel()
+        self.translated_preview.setObjectName("Preview")
+        self.translated_preview.setAlignment(Qt.AlignmentFlag.AlignCenter)
+
+        self.original_container = self._preview_column(
+            "ORIGINAL", self.original_preview
+        )
+        self.translated_container = self._preview_column(
+            "TRADUIT", self.translated_preview
+        )
+
+        inner = QWidget()
+        inner_layout = QHBoxLayout(inner)
+        inner_layout.setContentsMargins(0, 0, 0, 0)
+        inner_layout.setSpacing(14)
+        inner_layout.setAlignment(Qt.AlignmentFlag.AlignTop)
+        inner_layout.addWidget(self.original_container)
+        inner_layout.addWidget(self.translated_container)
+        inner_layout.addStretch()
+
+        self.preview_scroll = QScrollArea()
+        self.preview_scroll.setObjectName("PreviewScroll")
+        self.preview_scroll.setWidgetResizable(True)
+        self.preview_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self.preview_scroll.setWidget(inner)
+
+        body.addWidget(self.preview_scroll, 1)
+
+        layout.addWidget(card, 1)
+
+        self.refresh_previews()
+
+    def _preview_column(self, caption, label):
+
+        column = QWidget()
+        layout = QVBoxLayout(column)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(6)
+
+        caption_label = QLabel(caption)
+        caption_label.setObjectName("PreviewCaption")
+
+        layout.addWidget(caption_label)
+        layout.addWidget(label)
+        layout.addStretch()
+
+        return column
+
+    def set_preview_mode(self, mode, save=True):
+
+        if mode not in ("original", "translated", "compare"):
+            mode = "compare"
+
+        self.preview_mode = mode
+
+        self.original_container.setVisible(mode in ("original", "compare"))
+        self.translated_container.setVisible(mode in ("translated", "compare"))
+
+        for button in self.preview_group.buttons():
+            button.setChecked(button.property("value") == mode)
+
+        if save:
+            self.settings.setValue("preview_mode", mode)
+
+        self.refresh_previews()
+
+    def _preview_width(self):
+
+        available = max(220, self.preview_scroll.viewport().width() - 6)
+
+        if self.preview_mode == "compare":
+            return max(180, (available - 14) // 2 - 4)
+
+        return min(available, 620)
+
+    def _show_pixmap(self, label, pixmap, width, placeholder):
+
+        if pixmap is None or pixmap.isNull():
+
+            label.setPixmap(QPixmap())
+            label.setText(placeholder)
+            label.setFixedSize(width, min(380, int(width * 1.3)))
+            return
+
+        scaled = pixmap.scaledToWidth(
+            max(1, width - 4),
+            Qt.TransformationMode.SmoothTransformation
+        )
+
+        label.setText("")
+        label.setPixmap(scaled)
+        label.setFixedSize(width, scaled.height() + 4)
+
+    def refresh_previews(self):
+
+        # Le premier appel a lieu avant que la fenêtre ait sa taille finale
+        if not hasattr(self, "preview_scroll"):
+            return
+
+        width = self._preview_width()
+
+        self._show_pixmap(
+            self.original_preview,
+            self.original_pixmap,
+            width,
+            "Aucune image sélectionnée"
+        )
+
+        self._show_pixmap(
+            self.translated_preview,
+            self.translated_pixmap,
+            width,
+            "Le résultat apparaîtra ici"
+        )
+
+    def resizeEvent(self, event):
+
+        super().resizeEvent(event)
+
+        # Évite de redimensionner les images à chaque pixel déplacé
+        self.preview_timer.start()
+
+    def showEvent(self, event):
+
+        super().showEvent(event)
+
+        self.preview_timer.start()
+
+
+
     def create_settings_page(self):
 
         page = QWidget()
+        page.setMaximumWidth(900)
+
         layout = QVBoxLayout(page)
 
-        layout.setContentsMargins(40, 35, 40, 35)
-        layout.setSpacing(20)
+        layout.setContentsMargins(36, 30, 36, 30)
+        layout.setSpacing(18)
 
-        heading = QLabel("Paramètres")
+        heading = QLabel("PARAMÈTRES")
         heading.setObjectName("SectionTitle")
 
         description = QLabel(
-            "Personnalisez l'apparence de vos traductions."
+            "Personnalisez l'apparence de l'application et de vos traductions."
         )
+        description.setObjectName("Muted")
 
-        font_title = QLabel("Police de traduction")
+        layout.addWidget(heading)
+        layout.addWidget(description)
+        layout.addSpacing(6)
 
-        self.font_label = QLabel(
-            "Police actuelle : Par défaut"
-        )
+        # --- Apparence ---
+        theme_card, theme_body = self.make_card("Apparence")
+
+        theme_label = QLabel("THÈME")
+        theme_label.setObjectName("FieldLabel")
+
+        theme_row = QHBoxLayout()
+        theme_row.setSpacing(12)
+
+        self.theme_buttons = {}
+
+        for key in theme_names():
+
+            button = QPushButton(THEMES[key]["label"])
+            button.setCheckable(True)
+            button.setCursor(Qt.CursorShape.PointingHandCursor)
+            button.setMinimumHeight(70)
+            button.clicked.connect(
+                lambda checked=False, k=key: self.apply_theme(k)
+            )
+
+            self.theme_buttons[key] = button
+            theme_row.addWidget(button)
+
+        theme_body.addWidget(theme_label)
+        theme_body.addLayout(theme_row)
+
+        layout.addWidget(theme_card)
+
+        # --- Police ---
+        font_card, font_body = self.make_card("Police de traduction")
+
+        self.font_label = QLabel("Police actuelle : Par défaut")
+        self.font_label.setObjectName("Selection")
 
         if self.font_path:
             self.font_label.setText(
@@ -251,22 +827,27 @@ class MainWindow(QMainWindow):
             )
 
         self.font_button = QPushButton("Choisir une police")
-        mode_title = QLabel("Mode de dimensionnement")
+        self.font_button.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.font_button.clicked.connect(self.select_font)
+
+        mode_title = QLabel("MODE DE DIMENSIONNEMENT")
+        mode_title.setObjectName("FieldLabel")
 
         self.font_size_mode_combo = QComboBox()
         self.font_size_mode_combo.addItem("Automatique", "automatic")
         self.font_size_mode_combo.addItem("Manuel", "manual")
 
         index = self.font_size_mode_combo.findData(self.font_size_mode)
-        self.font_size_mode_combo.setCurrentIndex(index)
+        self.font_size_mode_combo.setCurrentIndex(max(0, index))
 
         self.font_size_mode_combo.currentIndexChanged.connect(
             self.change_font_size_mode
         )
-        size_title = QLabel("Taille de la police")
+
         self.font_size_label = QLabel(
             f"Taille actuelle : {self.font_size} px"
         )
+        self.font_size_label.setObjectName("Muted")
 
         self.font_size_slider = QSlider(Qt.Orientation.Horizontal)
         self.font_size_slider.setRange(10, 40)
@@ -277,25 +858,24 @@ class MainWindow(QMainWindow):
         self.font_size_slider.setEnabled(
             self.font_size_mode == "manual"
         )
-        self.font_button.clicked.connect(self.select_font)
 
-        layout.addWidget(heading)
-        layout.addWidget(description)
-        layout.addSpacing(20)
-        layout.addWidget(font_title)
-        layout.addWidget(self.font_label)
-        layout.addWidget(self.font_button)
+        font_body.addWidget(self.font_label)
+        font_body.addWidget(self.font_button)
+        font_body.addSpacing(6)
+        font_body.addWidget(mode_title)
+        font_body.addWidget(self.font_size_mode_combo)
+        font_body.addWidget(self.font_size_label)
+        font_body.addWidget(self.font_size_slider)
 
-        layout.addSpacing(25)
-        layout.addWidget(size_title)
-        layout.addWidget(mode_title)
-        layout.addWidget(self.font_size_mode_combo)
-        layout.addWidget(self.font_size_label)
-        layout.addWidget(self.font_size_slider)
+        layout.addWidget(font_card)
 
-        layout.addSpacing(30)
+        # --- Fournisseurs IA ---
+        providers_card, providers_body = self.make_card("Fournisseurs IA")
+
         self.providers_panel = ProvidersPanel()
-        layout.addWidget(self.providers_panel)
+        providers_body.addWidget(self.providers_panel)
+
+        layout.addWidget(providers_card)
 
         layout.addStretch()
 
@@ -306,6 +886,64 @@ class MainWindow(QMainWindow):
         scroll_area.setWidget(page)
 
         self.pages.addWidget(scroll_area)
+
+
+
+    def import_image(self):
+
+        file_path, _ = QFileDialog.getOpenFileName(
+            self,
+            "Sélectionner une image",
+            "",
+            "Images (*.png *.jpg *.jpeg *.webp)"
+        )
+
+        if file_path:
+
+            pixmap = QPixmap(file_path)
+
+            if pixmap.isNull():
+                QMessageBox.warning(
+                    self,
+                    "Erreur",
+                    "Impossible de charger cette image."
+                )
+                return
+
+            self.reset_selection()
+            self.selected_image_path = file_path
+            self.original_pixmap = pixmap
+            self.translated_pixmap = None
+
+            self.chapter_folder_label.setText(f"Image : {file_path}")
+
+            if self.preview_mode == "translated":
+                self.set_preview_mode("compare")
+            else:
+                self.refresh_previews()
+
+
+
+    def on_translation_finished_preview(self, image_path):
+
+        translated_pixmap = QPixmap(image_path)
+
+        if translated_pixmap.isNull():
+            return
+
+        self.translated_pixmap = translated_pixmap
+
+        if self.preview_mode == "original":
+            self.set_preview_mode("compare")
+        else:
+            self.refresh_previews()
+
+
+
+    def change_output_format(self, fmt):
+
+        self.output_format = fmt
+        self.settings.setValue("output_format", fmt)
 
 
 
@@ -359,173 +997,6 @@ class MainWindow(QMainWindow):
 
 
 
-    def create_import_section(self, layout):
-
-        title = QLabel("Importer votre Webtoon")
-        title.setObjectName("SectionTitle")
-
-        description = QLabel(
-            "Sélectionnez une image ou un dossier contenant un chapitre."
-        )
-
-        image_button = QPushButton("Importer une image")
-        image_button.clicked.connect(self.import_image)
-
-        chapter_button = QPushButton("Importer un chapitre")
-        chapter_button.clicked.connect(self.import_chapter)
-
-        batch_button = QPushButton("Importer plusieurs chapitres")
-        batch_button.clicked.connect(self.import_batch)
-
-        document_button = QPushButton("Importer des PDF / CBZ (un ou plusieurs)")
-        document_button.clicked.connect(self.import_document)
-        
-        self.chapter_folder_label = QLabel(
-            "Aucun chapitre sélectionné"
-        )
-        self.output_button = QPushButton(
-            "Choisir le dossier de destination"
-        )
-        self.output_button.clicked.connect(
-            self.select_output_folder
-        )
-
-        self.output_folder_label = QLabel(
-            "Aucun dossier de destination sélectionné"
-        )
-
-        layout.addWidget(title)
-        layout.addWidget(description)
-        layout.addWidget(image_button)
-        layout.addWidget(chapter_button)
-        layout.addWidget(batch_button)
-        layout.addWidget(document_button)
-        layout.addSpacing(10)
-        layout.addWidget(self.chapter_folder_label)
-        layout.addWidget(self.output_button)
-        layout.addWidget(self.output_folder_label)
-        format_label = QLabel("Format de sortie")
-
-        self.output_format_combo = QComboBox()
-        self.output_format_combo.addItem("Images (PNG)", "images")
-        self.output_format_combo.addItem("CBZ", "cbz")
-        self.output_format_combo.addItem("PDF", "pdf")
-        self.output_format_combo.setCurrentIndex(
-            max(0, self.output_format_combo.findData(self.output_format))
-        )
-        self.output_format_combo.currentIndexChanged.connect(
-            self.change_output_format
-        )
-
-        layout.addWidget(format_label)
-        layout.addWidget(self.output_format_combo)
-        self.translate_button = QPushButton("Lancer la traduction")
-        self.translate_button.clicked.connect(self.start_translation)
-        self.translate_button.setObjectName("PrimaryButton")
-        layout.addWidget(self.translate_button)
-        self.stop_button = QPushButton("Arrêter la traduction")
-        self.stop_button.setObjectName("DangerButton")
-        self.stop_button.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.stop_button.clicked.connect(self.stop_translation)
-        self.stop_button.setVisible(False)
-        layout.addWidget(self.stop_button)
-        self.progress_bar = QProgressBar()
-        self.progress_bar.setRange(0, 100)
-        self.progress_bar.setValue(0)
-        self.progress_bar.setFormat("%p%")
-        self.progress_bar.setVisible(False)
-
-        layout.addWidget(self.progress_bar)
-
-
-
-    def create_language_section(self, layout):
-
-        title = QLabel("Configuration linguistique")
-        title.setObjectName("SectionTitle")
-
-        self.source_language = QComboBox()
-        self.source_language.addItems([
-            "English", "French", "German",
-            "Japanese", "Korean", "Chinese",
-            "Spanish", "Italian"
-        ])
-
-        self.target_language = QComboBox()
-        self.target_language.addItems([
-            "German", "French", "English",
-            "Japanese", "Korean", "Chinese",
-            "Spanish", "Italian"
-        ])
-
-        self.target_language.setCurrentText("German")
-
-        layout.addWidget(title)
-        layout.addWidget(QLabel("Langue source"))
-        layout.addWidget(self.source_language)
-
-        layout.addWidget(QLabel("Langue cible"))
-        layout.addWidget(self.target_language)
-
-    
-    
-    def create_preview_section(self, layout):
-
-        title = QLabel("Aperçu de la traduction")
-        title.setObjectName("SectionTitle")
-
-        preview_layout = QHBoxLayout()
-
-        # Image originale
-        original_container = QVBoxLayout()
-
-        original_title = QLabel("Image originale")
-
-        self.original_preview = QLabel("Aucune image sélectionnée")
-        self.original_preview.setFixedWidth(400)
-        self.original_preview.setMinimumHeight(300)
-        self.original_preview.setAlignment(
-            Qt.AlignmentFlag.AlignCenter
-        )
-
-        self.original_preview.setStyleSheet("""
-            background-color: #202430;
-            border: 1px dashed #454B5C;
-            border-radius: 10px;
-        """)
-
-        original_container.addWidget(original_title)
-        original_container.addWidget(self.original_preview)
-
-        # Image traduite
-        translated_container = QVBoxLayout()
-
-        translated_title = QLabel("Image traduite")
-
-        self.translated_preview = QLabel("Le résultat apparaîtra ici")
-        self.translated_preview.setFixedWidth(400)
-        self.translated_preview.setMinimumHeight(300)
-        self.translated_preview.setAlignment(
-            Qt.AlignmentFlag.AlignCenter
-        )
-
-        self.translated_preview.setStyleSheet("""
-            background-color: #202430;
-            border: 1px dashed #454B5C;
-            border-radius: 10px;
-        """)
-
-        translated_container.addWidget(translated_title)
-        translated_container.addWidget(self.translated_preview)
-
-        preview_layout.addLayout(original_container)
-        preview_layout.addLayout(translated_container)
-
-        layout.addWidget(title)
-        layout.addLayout(preview_layout)
-
-
-
     def select_output_folder(self):
 
         folder_path = QFileDialog.getExistingDirectory(
@@ -541,39 +1012,6 @@ class MainWindow(QMainWindow):
             self.output_folder_label.setText(
                 f"Destination : {folder_path}"
             )
-
-
-
-    def import_image(self):
-
-        file_path, _ = QFileDialog.getOpenFileName(
-            self,
-            "Sélectionner une image",
-            "",
-            "Images (*.png *.jpg *.jpeg *.webp)"
-        )
-
-        if file_path:
-
-            self.reset_selection()
-            self.selected_image_path = file_path
-            self.original_pixmap = QPixmap(file_path)
-
-            if self.original_pixmap.isNull():
-                QMessageBox.warning(
-                    self,
-                    "Erreur",
-                    "Impossible de charger cette image."
-                )
-                return
-
-            scaled_pixmap = self.original_pixmap.scaledToWidth(
-                400,
-                Qt.TransformationMode.SmoothTransformation
-            )
-
-            self.original_preview.setPixmap(scaled_pixmap)
-            self.original_preview.setFixedSize(scaled_pixmap.size())
 
 
 
@@ -657,11 +1095,11 @@ class MainWindow(QMainWindow):
         return chapters
 
 
-    
+
     def start_translation(self):
 
-        source_language = self.source_language.currentText()
-        target_language = self.target_language.currentText()
+        source_language = self.source_language.currentData()
+        target_language = self.target_language.currentData()
 
         if source_language == target_language:
             QMessageBox.warning(
@@ -796,23 +1234,6 @@ class MainWindow(QMainWindow):
 
 
 
-    def on_translation_finished_preview(self, image_path):
-
-        translated_pixmap = QPixmap(image_path)
-
-        if translated_pixmap.isNull():
-            return
-
-        scaled_pixmap = translated_pixmap.scaledToWidth(
-            400,
-            Qt.TransformationMode.SmoothTransformation
-        )
-
-        self.translated_preview.setPixmap(scaled_pixmap)
-        self.translated_preview.setFixedSize(scaled_pixmap.size())
-
-
-
     def on_translation_finished(self, image_path):
 
         self.on_translation_finished_preview(image_path)
@@ -865,6 +1286,7 @@ class MainWindow(QMainWindow):
         self.progress_bar.setValue(current)
 
         self.on_translation_finished_preview(image_path)
+
 
 
     def on_chapter_finished(self, image_path):
@@ -974,11 +1396,15 @@ class MainWindow(QMainWindow):
                 f"Lot de chapitres : {folder_path}"
             )
 
+
+
     def reset_selection(self):
         self.selected_image_path = None
         self.selected_chapter_path = None
         self.selected_batch_path = None
         self.selected_document_paths = []
+
+
 
     def import_document(self):
         file_paths, _ = QFileDialog.getOpenFileNames(
@@ -1014,12 +1440,12 @@ class MainWindow(QMainWindow):
                 f"{len(file_paths)} documents, dans cet ordre : {names}"
             )
 
-    def change_output_format(self, index):
-        self.output_format = self.output_format_combo.itemData(index)
-        self.settings.setValue("output_format", self.output_format)
+
 
     def on_worker_status(self, message):
         self.translate_button.setText(message)
+
+
 
     def on_document_progress(
         self,
@@ -1045,6 +1471,8 @@ class MainWindow(QMainWindow):
 
         if image_path:
             self.on_translation_finished_preview(image_path)
+
+
 
     def on_documents_finished(
         self,
@@ -1082,19 +1510,27 @@ class MainWindow(QMainWindow):
         if last_image and Path(last_image).exists():
             self.on_translation_finished_preview(last_image)
 
+
+
     def stop_translation(self):
         self.stop_button.setEnabled(False)
         self.stop_button.setText("Arrêt en cours...")
         self.translate_button.setText("Arrêt en cours...")
         self.worker.cancel()
 
+
+
     def on_task_started(self):
         self.stop_button.setText("Arrêter la traduction")
         self.stop_button.setEnabled(True)
         self.stop_button.setVisible(True)
 
+
+
     def on_task_ended(self):
         self.stop_button.setVisible(False)
+
+
 
     def on_cancelled(self, message):
         self.progress_bar.setVisible(False)

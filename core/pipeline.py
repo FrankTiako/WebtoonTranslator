@@ -130,33 +130,22 @@ class TranslationPipeline:
             image_height=self.detector.image_height
         )
 
-        # 3. Regroupement linguistique
-        # Avec un seul fragment, il n'y a rien à regrouper : on évite
-        # un aller-retour complet avec l'IA.
-        if len(translated_items) > 1:
-            linguistic_groups = self.translator.group_linguistically(
-                translated_items
+        # 3. Regroupement + traduction de toute la page en UNE requête IA
+        translated_items = self.translator.translate_page(
+            translated_items,
+            context=context,
+            source_language=source_language,
+            target_language=target_language,
+            image_size=(
+                self.detector.image_width,
+                self.detector.image_height
             )
-        else:
-            linguistic_groups = [
-                [item["id"]] for item in translated_items
-            ]
+        )
 
         self._check_cancel()
 
-        items_by_id = {
-            item["id"]: item
-            for item in translated_items
-        }
-
-        for linguistic_group_id, group_ids in enumerate(linguistic_groups):
-
-            for item_id in group_ids:
-                items_by_id[item_id]["linguistic_group_id"] = (
-                    linguistic_group_id
-                )
-
-        # Limites de chaque groupe linguistique
+        # 4. Limites de chaque groupe linguistique (zone où sera
+        # replacé le texte traduit)
         linguistic_bounds = {}
 
         for item in translated_items:
@@ -197,21 +186,13 @@ class TranslationPipeline:
             if group_id in linguistic_bounds:
                 item["linguistic_bounds"] = linguistic_bounds[group_id]
 
+        results = translated_items
+
         print(
-            f"{len(translated_items)} texte(s) préparé(s), "
-            f"{len(linguistic_groups)} groupe(s).",
+            f"{len(results)} texte(s) traduit(s) en "
+            f"{len(linguistic_bounds)} groupe(s).",
             flush=True
         )
-
-        # 4. Traduction
-        results = self.translator.translate_items(
-            translated_items,
-            context=context,
-            source_language=source_language,
-            target_language=target_language
-        )
-
-        self._check_cancel()
 
         # 5. Masque + suppression du texte original, entièrement en
         # mémoire (plus de fichiers temporaires à écrire puis relire)

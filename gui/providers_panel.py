@@ -58,9 +58,6 @@ class ProvidersPanel(QWidget):
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(10)
 
-        title = QLabel("Fournisseurs IA")
-        title.setObjectName("SectionTitle")
-
         description = QLabel(
             "Les fournisseurs sont essayés dans l'ordre de la liste. "
             "Si l'un échoue (quota, clé refusée...), le suivant prend le "
@@ -68,6 +65,7 @@ class ProvidersPanel(QWidget):
             "même pendant une traduction."
         )
         description.setWordWrap(True)
+        description.setObjectName("Muted")
 
         self.provider_list = QListWidget()
         self.provider_list.setMinimumHeight(130)
@@ -76,11 +74,13 @@ class ProvidersPanel(QWidget):
         )
 
         self.delete_button = QPushButton("Supprimer le fournisseur sélectionné")
+        self.delete_button.setObjectName("DangerButton")
         self.delete_button.setEnabled(False)
         self.delete_button.clicked.connect(self.delete_selected)
 
         # --- Formulaire d'ajout ---
-        form_title = QLabel("Ajouter un fournisseur")
+        form_title = QLabel("AJOUTER UN FOURNISSEUR")
+        form_title.setObjectName("FieldLabel")
 
         self.preset_combo = QComboBox()
         for label, _, _, _ in PRESETS:
@@ -119,9 +119,9 @@ class ProvidersPanel(QWidget):
         buttons.addWidget(self.add_button)
 
         self.status_label = QLabel("")
+        self.status_label.setObjectName("Status")
         self.status_label.setWordWrap(True)
 
-        layout.addWidget(title)
         layout.addWidget(description)
         layout.addWidget(self.provider_list)
         layout.addWidget(self.delete_button)
@@ -222,9 +222,17 @@ class ProvidersPanel(QWidget):
 
     def show_status(self, message, error=False):
 
-        color = "#E5736B" if error else "#6FCF97"
-        self.status_label.setStyleSheet(f"color: {color};")
+        self.set_status_state("error" if error else "ok")
         self.status_label.setText(message)
+
+    def set_status_state(self, state):
+
+        self.status_label.setProperty("state", state)
+
+        # Force Qt à réappliquer la feuille de style avec la nouvelle valeur
+        style = self.status_label.style()
+        style.unpolish(self.status_label)
+        style.polish(self.status_label)
 
     # ------------------------------------------------------------------
 
@@ -237,7 +245,7 @@ class ProvidersPanel(QWidget):
 
         self.test_button.setEnabled(False)
         self.add_button.setEnabled(False)
-        self.status_label.setStyleSheet("")
+        self.set_status_state("")
         self.status_label.setText("Test en cours...")
 
         self.test_worker = ProviderTestWorker(self.manager, config, self)
