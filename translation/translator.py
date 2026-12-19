@@ -1,36 +1,19 @@
 
-import os
 import json
 
-from dotenv import load_dotenv
-from google import genai
-from google.genai import types
-
-import time
-from google.genai.errors import ServerError
-
 from collections import Counter
-from translation.ai_manager import AIManager
+from translation.ai_manager import get_ai_manager
 
 
 class GeminiTranslator:
 
-    def __init__(self, model="gemini-3.1-flash-lite"):
+    def __init__(self):
 
-        load_dotenv()
+        # Gestionnaire partagé avec l'interface : un fournisseur ajouté
+        # dans Paramètres > Fournisseurs IA est pris en compte tout de suite.
+        self.ai_manager = get_ai_manager()
 
-        api_key = os.getenv("GEMINI_API_KEY")
-
-        if not api_key:
-            raise ValueError(
-                "Clé GEMINI_API_KEY introuvable dans le fichier .env"
-            )
-
-        self.client = genai.Client(api_key=api_key)
-        self.model = model
-        self.ai_manager = AIManager()
-
-        print("Gemini Translator initialisé.")
+        print("Traducteur initialisé.")
 
     
     def translate_text(

@@ -45,3 +45,6 @@ results/
 
 # Configuration de l'éditeur
 .vscode/
+# Fournisseurs IA ajoutés depuis l'application (contient des clés API)
+providers.json
+providers.json.tmp

@@ -34,7 +34,11 @@ class TranslationWorker(QThread):
     batch_finished_signal = Signal(int, int, int, int, str)
     batch_progress_signal = Signal(int, int, int, int)
     status_signal = Signal(str)
-    document_finished_signal = Signal(str, str)
+    # docs réussis, docs échoués, pages réussies, pages échouées,
+    # détails, chemin du résultat, dernière image
+    documents_finished_signal = Signal(int, int, int, int, str, str, str)
+    # document courant, nb de documents, page, nb de pages, dernière image
+    document_progress_signal = Signal(int, int, int, int, str)
     cancelled_signal = Signal(str)
     task_started_signal = Signal()
     task_ended_signal = Signal()
@@ -92,6 +96,24 @@ class TranslationWorker(QThread):
             output_dir
         ))
 
+    def submit_documents(
+        self,
+        document_paths,
+        source_language,
+        target_language,
+        output_dir,
+        output_format
+    ):
+        """Met en file une suite de PDF / CBZ, traités l'un après l'autre."""
+
+        self.tasks.put((
+            "documents",
+            {"sources": list(document_paths), "format": output_format},
+            source_language,
+            target_language,
+            output_dir
+        ))
+
     def submit_document(
         self,
         document_path,
@@ -101,13 +123,13 @@ class TranslationWorker(QThread):
         output_format
     ):
 
-        self.tasks.put((
-            "document",
-            {"source": document_path, "format": output_format},
+        self.submit_documents(
+            [document_path],
             source_language,
             target_language,
-            output_dir
-        ))
+            output_dir,
+            output_format
+        )
 
     def cancel(self):
         """Demande l'arrêt de la traduction en cours."""
@@ -127,19 +149,48 @@ class TranslationWorker(QThread):
         self.tasks.put(None)
         self.wait()
 
-    def _run_document(
+    def _update_cancel_note(self, finished_documents, output_format):
+        """Message affiché si l'utilisateur arrête la traduction."""
+
+        parts = []
+
+        if finished_documents:
+            parts.append(
+                f"{finished_documents} document(s) entièrement traité(s) "
+                "et conservé(s)."
+            )
+
+        if output_format != "images":
+            parts.append(
+                f"Le fichier {output_format.upper()} du document en cours "
+                "n'a pas été créé, car il est incomplet."
+            )
+
+        self.cancel_note = " ".join(parts)
+
+    def _process_document(
         self,
-        options,
+        source,
+        name,
+        output_format,
         source_language,
         target_language,
-        output_dir
+        output_dir,
+        document_index,
+        document_count
     ):
-        """PDF/CBZ -> pages -> traduction -> images, CBZ ou PDF."""
+        """PDF/CBZ -> pages -> traduction -> images, CBZ ou PDF.
 
-        source = Path(options["source"])
-        output_format = options.get("format", "images")
+        Traite UN document et retourne un dictionnaire de résultats.
+        Ne touche pas à l'interface, sauf pour la progression.
+        """
+
+        source = Path(source)
         output_dir = Path(output_dir)
-        name = source.stem
+
+        prefix = ""
+        if document_count > 1:
+            prefix = f"Document {document_index}/{document_count} — "
 
         work_root = output_dir / "_work"
         work_dir = work_root / name
@@ -153,18 +204,12 @@ class TranslationWorker(QThread):
         try:
 
             # 1. Décomposition en images
-            self.status_signal.emit("Extraction des pages...")
-
-            if output_format != "images":
-                self.cancel_note = (
-                    f"Le fichier {output_format.upper()} n'a pas été "
-                    "créé, car le document est incomplet."
-                )
+            self.status_signal.emit(f"{prefix}Extraction des pages...")
 
             def on_extract(current, total):
                 self._check_cancel()
                 self.status_signal.emit(
-                    f"Extraction : {current}/{total}"
+                    f"{prefix}Extraction : {current}/{total}"
                 )
 
             pages = extract_document_pages(
@@ -212,39 +257,39 @@ class TranslationWorker(QThread):
                     shutil.copy2(page, kept_page)
                     final_images.append(kept_page)
 
-                    failed.append(f"- {page.name} : {error}")
+                    failed.append(f"- {source.name} / {page.name} : {error}")
 
                     print(f"ERREUR sur {page} : {error}", flush=True)
 
-                self.progress_signal.emit(index, total, last_result)
+                self.document_progress_signal.emit(
+                    document_index,
+                    document_count,
+                    index,
+                    total,
+                    last_result
+                )
 
             # 3. Réassemblage
             if output_format == "images":
                 exported = translated_dir
 
             else:
-                self.status_signal.emit("Création du fichier...")
+                self.status_signal.emit(f"{prefix}Création du fichier...")
 
                 exported = export_document(
                     final_images,
                     output_dir / name,
                     output_format,
-                    title=name,
+                    title=source.stem,
                     language=LANGUAGE_CODES.get(target_language)
                 )
 
-            details = "\n".join(failed) if failed else "Aucune erreur."
-
-            self.chapter_report_signal.emit(
-                successful,
-                len(failed),
-                details
-            )
-
-            self.document_finished_signal.emit(
-                str(exported),
-                last_result
-            )
+            return {
+                "exported": str(exported),
+                "last_result": last_result,
+                "successful": successful,
+                "failed": failed,
+            }
 
         finally:
 
@@ -255,6 +300,99 @@ class TranslationWorker(QThread):
                 work_root.rmdir()
             except OSError:
                 pass
+
+    def _run_documents(
+        self,
+        options,
+        source_language,
+        target_language,
+        output_dir
+    ):
+        """Traite une suite de PDF / CBZ, l'un après l'autre.
+
+        Un document en erreur n'arrête pas les suivants.
+        """
+
+        sources = [Path(path) for path in options["sources"]]
+        output_format = options.get("format", "images")
+        output_dir = Path(output_dir)
+
+        document_count = len(sources)
+
+        used_names = set()
+
+        documents_ok = 0
+        documents_failed = 0
+        pages_ok = 0
+        pages_failed = 0
+        details = []
+        results = []
+        last_image = ""
+
+        for document_index, source in enumerate(sources, start=1):
+
+            self._check_cancel()
+            self._update_cancel_note(documents_ok, output_format)
+
+            # Deux fichiers de même nom dans des dossiers différents
+            # ne doivent pas s'écraser
+            name = source.stem
+            counter = 2
+
+            while name.lower() in used_names:
+                name = f"{source.stem}_{counter}"
+                counter += 1
+
+            used_names.add(name.lower())
+
+            try:
+
+                result = self._process_document(
+                    source,
+                    name,
+                    output_format,
+                    source_language,
+                    target_language,
+                    output_dir,
+                    document_index,
+                    document_count
+                )
+
+            except TranslationCancelled:
+                raise
+
+            except Exception as error:
+
+                documents_failed += 1
+                details.append(f"- {source.name} : {error}")
+
+                print(f"ERREUR sur le document {source} : {error}", flush=True)
+
+                continue
+
+            documents_ok += 1
+            pages_ok += result["successful"]
+            pages_failed += len(result["failed"])
+            details.extend(result["failed"])
+            results.append(result["exported"])
+
+            if result["last_result"]:
+                last_image = result["last_result"]
+
+        if document_count == 1 and results:
+            result_path = results[0]
+        else:
+            result_path = str(output_dir)
+
+        self.documents_finished_signal.emit(
+            documents_ok,
+            documents_failed,
+            pages_ok,
+            pages_failed,
+            "\n".join(details) if details else "Aucune erreur.",
+            result_path,
+            last_image
+        )
 
     def run(self):
 
@@ -286,7 +424,7 @@ class TranslationWorker(QThread):
 
             task_type, data, source_language, target_language, output_dir = task
 
-            is_job = task_type in {"single", "chapter", "batch", "document"}
+            is_job = task_type in {"single", "chapter", "batch", "documents"}
 
             if is_job:
                 self.cancel_event.clear()
@@ -389,9 +527,9 @@ class TranslationWorker(QThread):
 
                     self.chapter_finished_signal.emit(last_result)
 
-                elif task_type == "document":
+                elif task_type == "documents":
 
-                    self._run_document(
+                    self._run_documents(
                         data,
                         source_language,
                         target_language,
@@ -513,3 +651,24 @@ class TranslationWorker(QThread):
             finally:
                 if is_job:
                     self.task_ended_signal.emit()
+
+class ProviderTestWorker(QThread):
+    """Teste une configuration de fournisseur IA sans bloquer l'interface."""
+
+    succeeded = Signal(str)
+    failed = Signal(str)
+
+    def __init__(self, manager, config, parent=None):
+        super().__init__(parent)
+
+        self.manager = manager
+        self.config = config
+
+    def run(self):
+
+        try:
+            answer = self.manager.test_config(self.config)
+            self.succeeded.emit(answer)
+
+        except Exception as error:
+            self.failed.emit(f"{type(error).__name__} : {error}")

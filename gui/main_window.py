@@ -24,6 +24,7 @@ from PySide6.QtGui import QPixmap, QFontDatabase
 
 from gui.styles import DARK_THEME
 from gui.workers import TranslationWorker
+from gui.providers_panel import ProvidersPanel
 
 
 
@@ -43,7 +44,7 @@ class MainWindow(QMainWindow):
         self.selected_chapter_path = None
         self.selected_batch_path = None
         self.selected_output_path = None
-        self.selected_document_path = None
+        self.selected_document_paths = []
         self.chapter_report = {
             "successful": 0,
             "failed": 0,
@@ -86,7 +87,8 @@ class MainWindow(QMainWindow):
         self.worker.batch_progress_signal.connect(self.on_batch_progress)
         self.worker.batch_finished_signal.connect(self.on_batch_finished)
         self.worker.status_signal.connect(self.on_worker_status)
-        self.worker.document_finished_signal.connect(self.on_document_finished)
+        self.worker.documents_finished_signal.connect(self.on_documents_finished)
+        self.worker.document_progress_signal.connect(self.on_document_progress)
         self.worker.cancelled_signal.connect(self.on_cancelled)
         self.worker.task_started_signal.connect(self.on_task_started)
         self.worker.task_ended_signal.connect(self.on_task_ended)
@@ -291,9 +293,19 @@ class MainWindow(QMainWindow):
         layout.addWidget(self.font_size_label)
         layout.addWidget(self.font_size_slider)
 
+        layout.addSpacing(30)
+        self.providers_panel = ProvidersPanel()
+        layout.addWidget(self.providers_panel)
+
         layout.addStretch()
 
-        self.pages.addWidget(page)
+        # La page est plus haute que la fenêtre : on la rend défilante
+        scroll_area = QScrollArea()
+        scroll_area.setWidgetResizable(True)
+        scroll_area.setFrameShape(QFrame.Shape.NoFrame)
+        scroll_area.setWidget(page)
+
+        self.pages.addWidget(scroll_area)
 
 
 
@@ -365,7 +377,7 @@ class MainWindow(QMainWindow):
         batch_button = QPushButton("Importer plusieurs chapitres")
         batch_button.clicked.connect(self.import_batch)
 
-        document_button = QPushButton("Importer un PDF / CBZ")
+        document_button = QPushButton("Importer des PDF / CBZ (un ou plusieurs)")
         document_button.clicked.connect(self.import_document)
         
         self.chapter_folder_label = QLabel(
@@ -667,14 +679,18 @@ class MainWindow(QMainWindow):
             )
             return
 
-        # Mode document (PDF / CBZ)
-        if self.selected_document_path:
+        # Mode documents (un ou plusieurs PDF / CBZ)
+        if self.selected_document_paths:
 
             self.translate_button.setEnabled(False)
-            self.translate_button.setText("Préparation du document...")
+            self.translate_button.setText("Préparation des documents...")
 
+            # La barre représente l'ensemble des documents : chaque
+            # document vaut 1000 points, répartis sur ses pages
+            self.progress_bar.setMaximum(
+                len(self.selected_document_paths) * 1000
+            )
             self.progress_bar.setValue(0)
-            self.progress_bar.setMaximum(1)
             self.progress_bar.setVisible(True)
 
             self.chapter_report = {
@@ -683,8 +699,8 @@ class MainWindow(QMainWindow):
                 "details": ""
             }
 
-            self.worker.submit_document(
-                self.selected_document_path,
+            self.worker.submit_documents(
+                self.selected_document_paths,
                 source_language,
                 target_language,
                 self.selected_output_path,
@@ -962,20 +978,41 @@ class MainWindow(QMainWindow):
         self.selected_image_path = None
         self.selected_chapter_path = None
         self.selected_batch_path = None
-        self.selected_document_path = None
+        self.selected_document_paths = []
 
     def import_document(self):
-        file_path, _ = QFileDialog.getOpenFileName(
+        file_paths, _ = QFileDialog.getOpenFileNames(
             self,
-            "Sélectionner un PDF ou un CBZ",
+            "Sélectionner un ou plusieurs PDF / CBZ",
             "",
             "Documents (*.pdf *.cbz *.zip)"
         )
 
-        if file_path:
-            self.reset_selection()
-            self.selected_document_path = file_path
-            self.chapter_folder_label.setText(f"Document : {file_path}")
+        if not file_paths:
+            return
+
+        # Tri naturel : « chapitre 2 » avant « chapitre 10 »
+        file_paths.sort(
+            key=lambda path: [
+                int(part) if part.isdigit() else part.lower()
+                for part in re.split(r"(\d+)", Path(path).name)
+            ]
+        )
+
+        self.reset_selection()
+        self.selected_document_paths = file_paths
+
+        if len(file_paths) == 1:
+            self.chapter_folder_label.setText(f"Document : {file_paths[0]}")
+        else:
+            names = ", ".join(Path(path).name for path in file_paths[:3])
+
+            if len(file_paths) > 3:
+                names += f"... (+{len(file_paths) - 3})"
+
+            self.chapter_folder_label.setText(
+                f"{len(file_paths)} documents, dans cet ordre : {names}"
+            )
 
     def change_output_format(self, index):
         self.output_format = self.output_format_combo.itemData(index)
@@ -984,27 +1021,63 @@ class MainWindow(QMainWindow):
     def on_worker_status(self, message):
         self.translate_button.setText(message)
 
-    def on_document_finished(self, exported_path, last_image):
+    def on_document_progress(
+        self,
+        document_index,
+        document_count,
+        page,
+        total_pages,
+        image_path
+    ):
+
+        done = (document_index - 1) * 1000 + int(page / total_pages * 1000)
+
+        self.progress_bar.setMaximum(document_count * 1000)
+        self.progress_bar.setValue(done)
+
+        if document_count > 1:
+            self.translate_button.setText(
+                f"Document {document_index}/{document_count} "
+                f"— Page {page}/{total_pages}"
+            )
+        else:
+            self.translate_button.setText(f"Traduction : {page}/{total_pages}")
+
+        if image_path:
+            self.on_translation_finished_preview(image_path)
+
+    def on_documents_finished(
+        self,
+        documents_ok,
+        documents_failed,
+        pages_ok,
+        pages_failed,
+        details,
+        result_path,
+        last_image
+    ):
         self.translate_button.setEnabled(True)
         self.translate_button.setText("Lancer la traduction")
         self.progress_bar.setVisible(False)
 
-        report = self.chapter_report
+        message = "Traitement terminé !\n\n"
 
-        message = (
-            "Document terminé !\n\n"
-            f"Pages réussies : {report['successful']}\n"
-            f"Pages échouées : {report['failed']}\n\n"
-            f"Résultat : {exported_path}"
-        )
-
-        if report["failed"] > 0:
+        if documents_ok + documents_failed > 1:
             message += (
-                "\n\nLes pages échouées sont conservées en version "
-                f"originale.\n{report['details']}"
+                f"Documents réussis : {documents_ok}\n"
+                f"Documents en échec : {documents_failed}\n\n"
             )
 
-        QMessageBox.information(self, "Bilan du document", message)
+        message += (
+            f"Pages traduites : {pages_ok}\n"
+            f"Pages conservées en version originale : {pages_failed}\n\n"
+            f"Résultat : {result_path}"
+        )
+
+        if documents_failed > 0 or pages_failed > 0:
+            message += f"\n\nDétails des erreurs :\n{details}"
+
+        QMessageBox.information(self, "Bilan du traitement", message)
 
         if last_image and Path(last_image).exists():
             self.on_translation_finished_preview(last_image)
