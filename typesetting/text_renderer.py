@@ -11,7 +11,9 @@ class TextRenderer:
         font_path=None,
         font_size=20,
         font_size_mode="automatic",
-        png_compress_level=3
+        png_compress_level=3,
+        unify_bubble_font=True,
+        bubble_gap_ratio=2.0
     ):
         self.font_manager = FontManager(font_path)
         self.font_size = font_size
@@ -20,6 +22,12 @@ class TextRenderer:
         # 0 = le plus rapide / fichier le plus gros, 9 = le plus lent.
         # Le défaut de Pillow (6) est lent sur les longues bandes.
         self.png_compress_level = png_compress_level
+
+        # Une bulle découpée en plusieurs groupes de texte garde la même
+        # taille de police. bubble_gap_ratio : écart vertical maximal entre
+        # deux groupes voisins, en multiples de la taille de police.
+        self.unify_bubble_font = unify_bubble_font
+        self.bubble_gap_ratio = bubble_gap_ratio
 
     def wrap_text(self, text, font, max_width, draw):
 
@@ -184,6 +192,98 @@ class TextRenderer:
 
         return best
 
+    # ------------------------------------------------------------------
+    # Mise en page : une taille de police commune par bulle
+    # ------------------------------------------------------------------
+    def _layout_at_size(self, text, draw, box_width, box_height, size):
+        """Mise en page à une taille imposée (None si ça ne tient pas)."""
+
+        font = self.font_manager.get_font(size)
+        lines = self.wrap_text(text, font, box_width, draw)
+
+        line_bbox = draw.textbbox((0, 0), "Ag", font=font)
+        line_height = (line_bbox[3] - line_bbox[1]) + 2
+
+        widest = max(
+            (
+                draw.textbbox((0, 0), line, font=font)[2]
+                - draw.textbbox((0, 0), line, font=font)[0]
+                for line in lines
+            ),
+            default=0
+        )
+
+        if len(lines) * line_height > box_height or widest > box_width:
+            return None
+
+        return font, lines
+
+    @staticmethod
+    def _font_size_of(font):
+        return getattr(font, "size", None)
+
+    def _same_bubble(self, a, b):
+        """Deux unités sont dans la même bulle si elles se chevauchent
+        horizontalement et si l'écart vertical est de l'ordre d'une ligne."""
+
+        overlap_x = min(a["x2"], b["x2"]) - max(a["x1"], b["x1"])
+        narrower = min(a["x2"] - a["x1"], b["x2"] - b["x1"])
+
+        if narrower <= 0 or overlap_x < 0.5 * narrower:
+            return False
+
+        gap_y = max(a["y1"], b["y1"]) - min(a["y2"], b["y2"])
+        max_gap = self.bubble_gap_ratio * max(a["size"], b["size"])
+
+        return gap_y <= max_gap
+
+    def _unify_bubble_sizes(self, units, draw):
+        """Applique à chaque bulle la plus petite taille de ses groupes."""
+
+        sizable = [u for u in units if u["size"]]
+
+        parent = list(range(len(sizable)))
+
+        def find(i):
+            while parent[i] != i:
+                parent[i] = parent[parent[i]]
+                i = parent[i]
+            return i
+
+        for i in range(len(sizable)):
+            for j in range(i + 1, len(sizable)):
+                if self._same_bubble(sizable[i], sizable[j]):
+                    parent[find(i)] = find(j)
+
+        clusters = {}
+
+        for index, unit in enumerate(sizable):
+            clusters.setdefault(find(index), []).append(unit)
+
+        for cluster in clusters.values():
+
+            if len(cluster) < 2:
+                continue
+
+            target = min(u["size"] for u in cluster)
+
+            for unit in cluster:
+
+                if unit["size"] == target:
+                    continue
+
+                layout = self._layout_at_size(
+                    unit["text"],
+                    draw,
+                    unit["box_width"],
+                    unit["box_height"],
+                    target
+                )
+
+                if layout is not None:
+                    unit["font"], unit["lines"] = layout
+                    unit["size"] = target
+
     def render(
         self,
         image_path,
@@ -200,8 +300,6 @@ class TextRenderer:
 
         image_width, image_height = image.size
 
-        rendered_count = 0
-
         rendered_groups = set()
 
         original_image = None
@@ -209,17 +307,18 @@ class TextRenderer:
         if original_image_path is not None:
             original_image = self._as_rgb_image(original_image_path)
 
+        # --- Passe 1 : une unité par groupe, avec sa taille idéale ----
+        units = []
+
         for item in items:
 
             group_id = item.get("linguistic_group_id")
 
             if group_id is not None:
 
-                # Ignorer un groupe déjà traité
                 if group_id in rendered_groups:
                     continue
 
-                # Récupérer la traduction complète du groupe
                 text = (
                     item.get("group_translated_text")
                     or item.get("translated_text")
@@ -232,7 +331,6 @@ class TextRenderer:
 
             else:
 
-                # Texte indépendant
                 text = item.get("translated_text")
 
                 if not text:
@@ -250,7 +348,6 @@ class TextRenderer:
                 y_max = group_bounds["y_max"]
 
             else:
-                # Sinon, utiliser la zone individuelle du texte
                 box = item.get("box")
 
                 if not box:
@@ -262,46 +359,28 @@ class TextRenderer:
                 y_min = min(point[1] for point in box)
                 y_max = max(point[1] for point in box)
 
-            # Détecter la couleur du texte dans l'image originale
             text_color = self.detect_text_color(
                 original_image,
                 (x_min, y_min, x_max, y_max)
             )
 
-            # Petite marge autour de la zone
             x_min = max(0, int(x_min - padding))
             y_min = max(0, int(y_min - padding))
-
-            x_max = min(
-                image_width,
-                int(x_max + padding)
-            )
-
-            y_max = min(
-                image_height,
-                int(y_max + padding)
-            )
+            x_max = min(image_width, int(x_max + padding))
+            y_max = min(image_height, int(y_max + padding))
 
             box_width = x_max - x_min
             box_height = y_max - y_min
-            
 
             if box_width <= 0 or box_height <= 0:
                 continue
 
-            # Recherche de la taille de police adaptée
             if self.font_size_mode == "manual":
-                font_size = max(
-                    min_font_size,
-                    int(self.font_size)
-                )
+                font_size = max(min_font_size, int(self.font_size))
             else:
-                font_size = max(
-                    min_font_size,
-                    int(box_height * 1.0)
-                )
+                font_size = max(min_font_size, int(box_height * 1.0))
 
-            selected_font, selected_lines = self.fit_text(
+            font, lines = self.fit_text(
                 text,
                 draw,
                 box_width,
@@ -310,69 +389,61 @@ class TextRenderer:
                 min_font_size
             )
 
-            if selected_font is None:
-                print(
-                    f"Texte ignoré : {text} "
-                    f"(zone trop petite)"
-                )
+            if font is None:
+                print(f"Texte ignoré : {text} (zone trop petite)")
                 continue
 
-            # Centrage horizontal et vertical
-            line_bbox = draw.textbbox(
-                (0, 0),
-                "Ag",
-                font=selected_font
-            )
+            units.append({
+                "text": text,
+                "color": text_color,
+                "x1": x_min, "y1": y_min, "x2": x_max, "y2": y_max,
+                "box_width": box_width,
+                "box_height": box_height,
+                "font": font,
+                "lines": lines,
+                "size": self._font_size_of(font)
+            })
 
-            line_height = (
-                line_bbox[3] - line_bbox[1]
-            ) + 2
+        # --- Passe 2 : même taille pour toutes les parties d'une bulle -
+        if self.unify_bubble_font and len(units) > 1:
+            self._unify_bubble_sizes(units, draw)
 
-            total_height = (
-                len(selected_lines) * line_height
-            )
+        # --- Passe 3 : dessin -----------------------------------------
+        for unit in units:
+
+            font = unit["font"]
+
+            line_bbox = draw.textbbox((0, 0), "Ag", font=font)
+            line_height = (line_bbox[3] - line_bbox[1]) + 2
+
+            total_height = len(unit["lines"]) * line_height
 
             current_y = (
-                y_min + (box_height - total_height) / 2
+                unit["y1"] + (unit["box_height"] - total_height) / 2
             )
 
-            for line in selected_lines:
+            for line in unit["lines"]:
 
-                text_bbox = draw.textbbox(
-                    (0, 0),
-                    line,
-                    font=selected_font
-                )
+                text_bbox = draw.textbbox((0, 0), line, font=font)
+                text_width = text_bbox[2] - text_bbox[0]
 
-                text_width = (
-                    text_bbox[2] - text_bbox[0]
-                )
-
-                x = (
-                    x_min
-                    + (box_width - text_width) / 2
-                )
+                x = unit["x1"] + (unit["box_width"] - text_width) / 2
 
                 draw.text(
                     (x, current_y),
                     line,
-                    fill=text_color,
-                    font=selected_font
+                    fill=unit["color"],
+                    font=font
                 )
 
                 current_y += line_height
-
-            rendered_count += 1
 
         image.save(
             output_path,
             compress_level=self.png_compress_level
         )
 
-        print(
-            f"{rendered_count} texte(s) inséré(s)."
-        )
-
+        print(f"{len(units)} texte(s) inséré(s).")
         print(f"Image enregistrée : {output_path}")
 
         return image
