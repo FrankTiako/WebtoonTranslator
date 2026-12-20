@@ -69,7 +69,10 @@ class TextProcessor:
         ):
             return "narration"
 
-        if normalized in sound_effects:
+        if (
+            normalized in sound_effects
+            or self.looks_like_sound_effect(text)
+        ):
             return "sound_effect"
 
         words = re.findall(r"[A-Z]+", normalized)
@@ -95,6 +98,59 @@ class TextProcessor:
 
         return "other"
 
+
+    # Onomatopées / idéophones : ils ne sont ni traduits ni effacés.
+    EXTRA_SOUND_EFFECTS = {
+        "THUMP", "BAM", "BAMM", "BZZ", "BUZZ", "CREAK", "CRACK", "CRUNCH",
+        "DING", "DONG", "FLASH", "FWOOSH", "GRR", "GULP", "HMM", "HMPH",
+        "HUFF", "KRAK", "PLOP", "POP", "RING", "RUMBLE", "SCREECH", "SHH",
+        "SLASH", "SLURP", "SNAP", "SPLAT", "SWISH", "SWOOSH", "TCH", "THWACK",
+        "TICK", "TOCK", "TSK", "VROOM", "WHIRR", "ZAP", "ZOOM"
+    }
+
+    _SOUND_SCRIPTS = (
+        "\u3040-\u30ff"      # hiragana + katakana
+        "\uac00-\ud7af"      # syllabes hangul
+    )
+
+    def looks_like_sound_effect(self, text):
+        """Détecte les cas SÛRS d'onomatopées, sans IA.
+
+        Les autres (la majorité, surtout en japonais, coréen et chinois)
+        sont signalés par l'IA lors de la traduction du chapitre.
+        """
+
+        compact = re.sub(r"[\s!?.,~…ー\-♪♡★☆·・]+", "", text)
+
+        if not compact:
+            return False
+
+        upper = compact.upper()
+
+        if upper in self.EXTRA_SOUND_EFFECTS:
+            return True
+
+        words = text.split()
+
+        # Lettres latines étirées : BOOOM, KRAAAK, SSSH...
+        if (
+            len(words) <= 2
+            and re.fullmatch(r"[A-Za-z]+", compact)
+            and re.search(r"([A-Za-z])\1{2,}", compact)
+        ):
+            return True
+
+        # Kana / hangul : un même signe 3 fois (ドドド, 쿵쿵쿵) ou une
+        # courte syllabe répétée (쿵쿵, 두근두근, ゴゴ)
+        if re.fullmatch(f"[{self._SOUND_SCRIPTS}]+", compact):
+
+            if re.search(r"(.)\1{2,}", compact):
+                return True
+
+            if len(compact) <= 8 and re.fullmatch(r"(.{1,3})\1+", compact):
+                return True
+
+        return False
 
     def group_nearby_texts(self, processed_texts, threshold=60):
 

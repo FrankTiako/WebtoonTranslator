@@ -1,0 +1,2374 @@
+From 2fb1be4d23f8f74298561371f3110f6025e6e516 Mon Sep 17 00:00:00 2001
+From: WebtoonTranslator <dev@localhost>
+Date: Sun, 20 Dec 2026 20:20:16 +0000
+Subject: [PATCH] Traduction par chapitre, OCR par langue, reprise et arret
+ immediat
+
+- Une requete IA par chapitre (lots de pages entieres si le budget de
+  jetons est depasse) au lieu d'une requete par page ; regroupement des
+  fragments en local, sans IA (translation/chapter_translator.py).
+- OCR PaddleOCR selon la langue source, une instance par langue creee a
+  la demande (ocr/detector.py, core/pipeline.py).
+- Reprise apres arret ou plantage : OCR, lots traduits et pages rendues
+  sont sauvegardes (core/chapter_job.py, gui/workers.py).
+- Arret immediat pendant les appels IA et les attentes entre essais
+  (translation/ai_manager.py, core/errors.py).
+- Les onomatopees et ideophones ne sont plus traduits ni effaces
+  (core/text_processor.py).
+---
+ core/chapter_job.py               | 437 +++++++++++++++++++++++++
+ core/errors.py                    |  11 +
+ core/pipeline.py                  | 331 ++++++++++++-------
+ core/text_processor.py            |  58 +++-
+ gui/workers.py                    | 435 ++++++++++++++++---------
+ ocr/detector.py                   |  43 ++-
+ translation/ai_manager.py         | 107 ++++++-
+ translation/chapter_translator.py | 507 ++++++++++++++++++++++++++++++
+ 8 files changed, 1658 insertions(+), 271 deletions(-)
+ create mode 100644 core/chapter_job.py
+ create mode 100644 core/errors.py
+ create mode 100644 translation/chapter_translator.py
+
+diff --git a/core/chapter_job.py b/core/chapter_job.py
+new file mode 100644
+index 0000000..66be658
+--- /dev/null
++++ b/core/chapter_job.py
+@@ -0,0 +1,437 @@
++"""Traduction d'un chapitre (liste d'images) avec reprise possible.
++
++Les trois phases :
++
++    1. OCR + analyse locale de chaque page            (sauvegardé page par page)
++    2. Traduction de TOUT le chapitre en une requête   (sauvegardée lot par lot)
++       (plusieurs requêtes seulement si le budget de jetons est dépassé)
++    3. Effacement du texte d'origine + insertion       (page par page, atomique)
++
++Si le travail s'arrête (bouton Stop, panne réseau, plantage, coupure de
++courant), le dossier `state_dir` est conservé. Relancer la MÊME traduction
++(mêmes images, mêmes langues) reprend exactement où elle s'est arrêtée :
++aucune page n'est relue par l'OCR, aucun lot n'est repayé à l'IA, aucune
++page déjà rendue n'est redessinée.
++
++Si les images ou les langues changent, l'ancien état est ignoré et effacé.
++Quand le chapitre est terminé, l'état est supprimé.
++"""
++
++import json
++import os
++import shutil
++from pathlib import Path
++
++from core.errors import TranslationCancelled
++
++STATE_VERSION = 1
++
++
++def _json_default(value):
++    """Convertit les types numpy rencontrés dans les résultats OCR."""
++
++    if hasattr(value, "item"):
++        return value.item()
++
++    if hasattr(value, "tolist"):
++        return value.tolist()
++
++    raise TypeError(f"Type non sérialisable : {type(value)}")
++
++
++def _write_json(path, data):
++    """Écriture atomique : le fichier est complet ou absent."""
++
++    path = Path(path)
++    path.parent.mkdir(parents=True, exist_ok=True)
++
++    temporary = path.with_name(path.name + ".tmp")
++
++    temporary.write_text(
++        json.dumps(data, ensure_ascii=False, default=_json_default),
++        encoding="utf-8"
++    )
++
++    os.replace(temporary, path)
++
++
++def _read_json(path):
++
++    try:
++        return json.loads(Path(path).read_text(encoding="utf-8"))
++    except (OSError, ValueError):
++        return None
++
++
++class ChapterJob:
++
++    def __init__(
++        self,
++        pipeline,
++        image_paths,
++        output_dir,
++        source_language,
++        target_language,
++        state_dir=None,
++        context=None,
++        progress_callback=None
++    ):
++        """
++        state_dir         : dossier de l'état de reprise (None = pas de
++                            reprise, tout reste en mémoire).
++        progress_callback : fonction appelée avec
++                            (unités_faites, unités_totales, phase,
++                             courant, total, dernière_image)
++                            phase = "load_ocr", "ocr", "translate" ou
++                            "render".
++        """
++
++        self.pipeline = pipeline
++        self.image_paths = [Path(path) for path in image_paths]
++        self.output_dir = Path(output_dir)
++        self.source_language = source_language
++        self.target_language = target_language
++        self.state_dir = Path(state_dir) if state_dir else None
++        self.context = context
++        self.progress_callback = progress_callback
++
++        self.rendered = {}
++
++    # ------------------------------------------------------------------
++    # Outils
++    # ------------------------------------------------------------------
++    def _progress(self, done, total, phase, current=0, count=0, last=""):
++
++        if self.progress_callback:
++            self.progress_callback(done, total, phase, current, count, last)
++
++    def _check_cancel(self):
++
++        self.pipeline._check_cancel()
++
++    # ------------------------------------------------------------------
++    # État de reprise
++    # ------------------------------------------------------------------
++    def _signature(self):
++
++        pages = []
++
++        for path in self.image_paths:
++
++            try:
++                size = path.stat().st_size
++            except OSError:
++                size = -1
++
++            pages.append([path.name, size])
++
++        return {
++            "version": STATE_VERSION,
++            "source": self.source_language,
++            "target": self.target_language,
++            "context": self.context or "",
++            "pages": pages
++        }
++
++    def _save_state(self):
++
++        if not self.state_dir:
++            return
++
++        _write_json(
++            self.state_dir / "state.json",
++            {
++                "signature": self._state_signature,
++                "rendered": self.rendered
++            }
++        )
++
++    def _prepare_state(self):
++        """Retourne True si un état compatible existe (reprise)."""
++
++        self._state_signature = self._signature()
++        self.rendered = {}
++
++        if not self.state_dir:
++            return False
++
++        data = _read_json(self.state_dir / "state.json")
++
++        if data and data.get("signature") == self._state_signature:
++
++            self.rendered = dict(data.get("rendered", {}))
++
++            done = len(self.rendered)
++
++            print(
++                f"Reprise d'un travail interrompu : {done} page(s) déjà "
++                "rendue(s).",
++                flush=True
++            )
++
++            return True
++
++        # Aucun état, ou état d'un autre travail : on repart de zéro
++        shutil.rmtree(self.state_dir, ignore_errors=True)
++        self.state_dir.mkdir(parents=True, exist_ok=True)
++
++        self._save_state()
++
++        return False
++
++    def _clear_state(self):
++
++        if self.state_dir:
++            shutil.rmtree(self.state_dir, ignore_errors=True)
++
++    def _ocr_file(self, name):
++
++        return self.state_dir / "ocr" / f"{name}.json"
++
++    # ------------------------------------------------------------------
++    # Exécution
++    # ------------------------------------------------------------------
++    def run(self):
++        """Retourne {"images": [chemins dans l'ordre], "failed": [str],
++        "last_result": str, "skipped_groups": int}."""
++
++        pipeline = self.pipeline
++
++        count = len(self.image_paths)
++
++        if count == 0:
++            raise ValueError("Aucune image à traduire.")
++
++        self.output_dir.mkdir(parents=True, exist_ok=True)
++
++        self._prepare_state()
++
++        total_units = 2 * count + 1
++        done_units = 0
++
++        failed = []
++        pages = []
++
++        # ------------------------------------------------------------
++        # 1. OCR + analyse locale
++        # ------------------------------------------------------------
++        for index, path in enumerate(self.image_paths, start=1):
++
++            self._check_cancel()
++
++            page = {
++                "index": index,
++                "path": path,
++                "error": None,
++                "width": 0,
++                "height": 0,
++                "items": [],
++                "groups": []
++            }
++
++            pages.append(page)
++
++            cached = (
++                _read_json(self._ocr_file(path.name))
++                if self.state_dir else None
++            )
++
++            try:
++
++                if cached is not None:
++                    analysis = cached
++
++                else:
++
++                    if not pipeline.has_detector(self.source_language):
++                        self._progress(
++                            done_units,
++                            total_units,
++                            "load_ocr",
++                            0,
++                            0
++                        )
++
++                    analysis = pipeline.analyze_page(
++                        path,
++                        self.source_language
++                    )
++
++                    if self.state_dir:
++                        _write_json(self._ocr_file(path.name), analysis)
++
++                page["width"] = analysis["width"]
++                page["height"] = analysis["height"]
++                page["items"] = analysis["items"]
++
++                page["groups"] = pipeline.build_groups(
++                    page["items"],
++                    page["width"],
++                    page["height"]
++                )
++
++            except Exception as error:
++
++                if isinstance(error, TranslationCancelled):
++                    raise
++
++                page["error"] = str(error)
++                failed.append(f"- {path.name} : {error}")
++
++                print(f"ERREUR OCR sur {path} : {error}", flush=True)
++
++            done_units += 1
++
++            self._progress(done_units, total_units, "ocr", index, count)
++
++        # ------------------------------------------------------------
++        # 2. Traduction du chapitre entier
++        # ------------------------------------------------------------
++        self._check_cancel()
++
++        groups_for_ai = []
++
++        for page in pages:
++
++            for group in page["groups"]:
++
++                groups_for_ai.append({
++                    "uid": f"{page['path'].name}#{group['gid']}",
++                    "page": page["index"],
++                    "text": group["text"],
++                    "category": group["category"],
++                    "x": group["x"],
++                    "y": group["y"]
++                })
++
++        def on_batch(finished, total):
++
++            self._progress(
++                count + (finished / total if total else 1),
++                total_units,
++                "translate",
++                finished,
++                total
++            )
++
++        results = pipeline.translator.translate(
++            groups_for_ai,
++            context=self.context,
++            source_language=self.source_language,
++            target_language=self.target_language,
++            checkpoint_dir=(
++                self.state_dir / "translations" if self.state_dir else None
++            ),
++            progress_callback=on_batch
++        )
++
++        done_units = count + 1
++
++        # ------------------------------------------------------------
++        # 3. Rendu page par page
++        # ------------------------------------------------------------
++        images = []
++        last_result = ""
++        skipped_groups = 0
++
++        for page in pages:
++
++            self._check_cancel()
++
++            path = page["path"]
++            final_path = self.output_dir / f"{path.stem}.png"
++
++            try:
++
++                if page["error"] is not None:
++                    raise RuntimeError(page["error"])
++
++                already_done = (
++                    self.rendered.get(path.name) == final_path.name
++                    and final_path.exists()
++                )
++
++                if not already_done:
++
++                    translations = {}
++
++                    for group in page["groups"]:
++
++                        uid = f"{path.name}#{group['gid']}"
++                        result = results.get(uid)
++
++                        if result and result.get("text") and not result.get("sfx"):
++                            translations[group["gid"]] = result["text"]
++
++                        elif result and result.get("missing"):
++                            skipped_groups += 1
++
++                    render_items = pipeline.build_render_items(
++                        page["items"],
++                        page["groups"],
++                        translations
++                    )
++
++                    temporary = self.output_dir / f"{path.stem}.tmp.png"
++
++                    try:
++                        pipeline.render_page(path, render_items, temporary)
++                        os.replace(temporary, final_path)
++
++                    finally:
++                        if temporary.exists():
++                            temporary.unlink()
++
++                    self.rendered[path.name] = final_path.name
++                    self._save_state()
++
++                images.append(final_path)
++                last_result = str(final_path)
++
++            except Exception as error:
++
++                if isinstance(error, TranslationCancelled):
++                    raise
++
++                # La page d'origine est conservée : le résultat reste complet
++                kept = self.output_dir / path.name
++
++                try:
++                    if kept.resolve() != path.resolve():
++                        shutil.copy2(path, kept)
++                except OSError:
++                    pass
++
++                images.append(kept)
++
++                if not any(line.startswith(f"- {path.name} :") for line in failed):
++                    failed.append(f"- {path.name} : {error}")
++
++                print(f"ERREUR sur {path} : {error}", flush=True)
++
++            done_units += 1
++
++            self._progress(
++                done_units,
++                total_units,
++                "render",
++                page["index"],
++                count,
++                last_result
++            )
++
++        if skipped_groups:
++            print(
++                f"{skipped_groups} texte(s) non traduit(s) par l'IA : "
++                "conservé(s) dans leur langue d'origine.",
++                flush=True
++            )
++
++        self._clear_state()
++
++        return {
++            "images": images,
++            "failed": failed,
++            "last_result": last_result,
++            "skipped_groups": skipped_groups
++        }
+diff --git a/core/errors.py b/core/errors.py
+new file mode 100644
+index 0000000..4afdadd
+--- /dev/null
++++ b/core/errors.py
+@@ -0,0 +1,11 @@
++"""Exceptions communes à tout le projet.
++
++TranslationCancelled est définie ici (et non dans core/pipeline.py) pour
++que translation/ai_manager.py puisse la lever sans import circulaire.
++core/pipeline.py la ré-exporte : `from core.pipeline import
++TranslationCancelled` continue donc de fonctionner.
++"""
++
++
++class TranslationCancelled(Exception):
++    """Levée quand l'utilisateur arrête la traduction."""
+diff --git a/core/pipeline.py b/core/pipeline.py
+index 7fe13a7..23a0c6e 100644
+--- a/core/pipeline.py
++++ b/core/pipeline.py
+@@ -1,21 +1,27 @@
++from collections import Counter, OrderedDict
+ from pathlib import Path
+ 
+ import cv2
+ from PIL import Image
+ 
+-from ocr.detector import TextDetector
+-from translation.translator import GeminiTranslator
++from core.errors import TranslationCancelled  # noqa: F401  (ré-exportée)
+ from core.text_processor import TextProcessor
+-
+ from cleaning.mask_generator import MaskGenerator
++from ocr.detector import TextDetector
++from translation.chapter_translator import ChapterTranslator
+ from typesetting.text_renderer import TextRenderer
+ 
+ 
+-class TranslationCancelled(Exception):
+-    """Levée quand l'utilisateur arrête la traduction."""
+-
+-
+ class TranslationPipeline:
++    """Étapes d'une page, utilisées par core/chapter_job.py :
++
++        analyze_page()       OCR + analyse locale (une langue source)
++        build_groups()       regroupement local des fragments, sans IA,
++                             onomatopées écartées
++        (traduction)         faite pour TOUT le chapitre par ChapterTranslator
++        build_render_items() applique les traductions aux fragments
++        render_page()        efface le texte d'origine et pose la traduction
++    """
+ 
+     def __init__(
+         self,
+@@ -34,8 +40,10 @@ class TranslationPipeline:
+         # (branchée par le worker)
+         self.cancel_check = None
+ 
+-        self.detector = TextDetector()
+-        self.translator = GeminiTranslator()
++        # Un détecteur OCR par langue source, créé à la première demande
++        self._detectors = {}
++
++        self.translator = ChapterTranslator(cancel_check=self._cancelled)
+         self.text_processor = TextProcessor()
+ 
+         self.mask_generator = MaskGenerator()
+@@ -47,158 +55,229 @@ class TranslationPipeline:
+ 
+         print("Pipeline prêt.")
+ 
+-
+-
++    # ------------------------------------------------------------------
++    # Annulation / journal
++    # ------------------------------------------------------------------
+     def _log(self, message):
+ 
+         if self.verbose:
+             print(message, flush=True)
+ 
++    def _cancelled(self):
+ 
++        return bool(self.cancel_check and self.cancel_check())
+ 
+     def _check_cancel(self):
+ 
+-        if self.cancel_check and self.cancel_check():
++        if self._cancelled():
+             raise TranslationCancelled(
+                 "Traduction arrêtée par l'utilisateur."
+             )
+ 
++    # ------------------------------------------------------------------
++    # OCR : une instance par langue, mise en cache
++    # ------------------------------------------------------------------
++    def get_detector(self, language):
+ 
++        if language not in self._detectors:
++            self._detectors[language] = TextDetector(language=language)
+ 
+-    def process_image(
+-        self,
+-        image_path,
+-        context=None,
+-        source_language="English",
+-        target_language="German",
+-        output_dir="results"
+-    ):
++        return self._detectors[language]
+ 
+-        image_path = Path(image_path)
++    def has_detector(self, language):
++
++        return language in self._detectors
++
++    # ------------------------------------------------------------------
++    # 1. Analyse d'une page (OCR + traitement local)
++    # ------------------------------------------------------------------
++    def analyze_page(self, image_path, source_language="English"):
++        """Retourne {"width", "height", "items"} (items = textes traités).
+ 
+-        output_dir = Path(output_dir)
+-        output_dir.mkdir(parents=True, exist_ok=True)
++        Le résultat est sérialisable en JSON (utilisé pour la reprise).
++        """
++
++        image_path = Path(image_path)
+ 
+         if not image_path.exists():
+-            raise FileNotFoundError(
+-                f"Image introuvable : {image_path}"
+-            )
++            raise FileNotFoundError(f"Image introuvable : {image_path}")
+ 
+-        print(f"Analyse de l'image : {image_path.name}", flush=True)
++        detector = self.get_detector(source_language)
+ 
+-        self._check_cancel()
++        detected_items = detector.extract_text(image_path)
+ 
+-        # 1. Extraction des textes (OCR)
+-        detected_items = self.detector.extract_text(image_path)
++        width = detector.image_width
++        height = detector.image_height
+ 
+         self._log(f"OCR terminé : {len(detected_items)} texte(s).")
+ 
+-        self._check_cancel()
++        items = self.text_processor.process(
++            detected_items,
++            image_width=width,
++            image_height=height
++        ) if detected_items else []
+ 
+-        # Si aucun texte n'est détecté, conserver l'image originale
+-        if not detected_items:
++        return {"width": width, "height": height, "items": items}
+ 
+-            final_image_path = (
+-                output_dir / f"{image_path.stem}_translated.png"
+-            )
++    # ------------------------------------------------------------------
++    # 2. Regroupement LOCAL (sans IA)
++    # ------------------------------------------------------------------
++    def build_groups(self, items, image_width, image_height):
++        """Un groupe = les fragments voisins d'une même bulle / zone de
++        texte (distance, voir TextProcessor.group_nearby_texts).
+ 
+-            image = cv2.imread(str(image_path))
++        Les fragments classés « sound_effect » sont écartés : ils ne sont
++        ni traduits, ni effacés. Ils restent donc intacts dans l'image,
++        même s'ils se trouvent à côté d'une bulle.
++        """
+ 
+-            if image is None:
+-                raise ValueError(
+-                    f"Impossible de charger l'image : {image_path}"
+-                )
++        spatial = OrderedDict()
++
++        ordered = sorted(
++            items,
++            key=lambda item: item.get("reading_order", item.get("id", 0))
++        )
+ 
+-            success = cv2.imwrite(str(final_image_path), image)
++        for item in ordered:
+ 
+-            if not success:
+-                raise RuntimeError(
+-                    f"Impossible d'enregistrer l'image : {final_image_path}"
+-                )
++            key = item.get("group_id")
+ 
+-            print(
+-                f"Aucun texte détecté. Image copiée : {final_image_path}",
+-                flush=True
+-            )
++            if key is None:
++                key = f"single_{item['id']}"
+ 
+-            return final_image_path
++            spatial.setdefault(key, []).append(item)
+ 
+-        # 2. Préparation des textes (catégories, géométrie, groupes)
+-        translated_items = self.text_processor.process(
+-            detected_items,
+-            image_width=self.detector.image_width,
+-            image_height=self.detector.image_height
+-        )
++        groups = []
+ 
+-        # 3. Regroupement + traduction de toute la page en UNE requête IA
+-        translated_items = self.translator.translate_page(
+-            translated_items,
+-            context=context,
+-            source_language=source_language,
+-            target_language=target_language,
+-            image_size=(
+-                self.detector.image_width,
+-                self.detector.image_height
++        for fragments in spatial.values():
++
++            kept = [
++                fragment for fragment in fragments
++                if fragment.get("category") != "sound_effect"
++            ]
++
++            if not kept:
++                continue
++
++            text = " ".join(
++                fragment.get("original_text", "").strip()
++                for fragment in kept
++                if fragment.get("original_text", "").strip()
+             )
+-        )
+ 
+-        self._check_cancel()
++            if not text:
++                continue
++
++            xs_min, ys_min, xs_max, ys_max = [], [], [], []
++
++            for fragment in kept:
++
++                box = fragment["box"]
++
++                xs_min.append(min(point[0] for point in box))
++                ys_min.append(min(point[1] for point in box))
++                xs_max.append(max(point[0] for point in box))
++                ys_max.append(max(point[1] for point in box))
++
++            bounds = {
++                "x_min": min(xs_min),
++                "y_min": min(ys_min),
++                "x_max": max(xs_max),
++                "y_max": max(ys_max)
++            }
++
++            center_x = (bounds["x_min"] + bounds["x_max"]) / 2
++            center_y = (bounds["y_min"] + bounds["y_max"]) / 2
++
++            category = Counter(
++                fragment.get("category", "other") for fragment in kept
++            ).most_common(1)[0][0]
++
++            groups.append({
++                "gid": len(groups) + 1,
++                "item_ids": [fragment["id"] for fragment in kept],
++                "text": text,
++                "category": category,
++                "x": round(center_x * 100 / image_width) if image_width else 0,
++                "y": round(center_y * 100 / image_height) if image_height else 0,
++                "bounds": bounds
++            })
++
++        return groups
+ 
+-        # 4. Limites de chaque groupe linguistique (zone où sera
+-        # replacé le texte traduit)
+-        linguistic_bounds = {}
++    # ------------------------------------------------------------------
++    # 3. Application des traductions aux fragments
++    # ------------------------------------------------------------------
++    def build_render_items(self, items, groups, translations):
++        """translations : {gid: texte traduit}.
+ 
+-        for item in translated_items:
++        Seuls les groupes traduits sont renvoyés : le reste (onomatopées,
++        lignes que l'IA a oubliées) n'est ni masqué ni redessiné.
++        """
+ 
+-            group_id = item.get("linguistic_group_id")
+-            box = item.get("box")
++        items_by_id = {item["id"]: item for item in items}
+ 
+-            if group_id is None or not box:
++        render_items = []
++
++        for group in groups:
++
++            text = translations.get(group["gid"])
++
++            if not text:
+                 continue
+ 
+-            x_min = min(point[0] for point in box)
+-            y_min = min(point[1] for point in box)
+-            x_max = max(point[0] for point in box)
+-            y_max = max(point[1] for point in box)
++            fragments = sorted(
++                (items_by_id[item_id] for item_id in group["item_ids"]),
++                key=lambda item: item.get(
++                    "reading_order",
++                    item.get("id", 0)
++                )
++            )
+ 
+-            if group_id not in linguistic_bounds:
++            for position, fragment in enumerate(fragments):
+ 
+-                linguistic_bounds[group_id] = {
+-                    "x_min": x_min,
+-                    "y_min": y_min,
+-                    "x_max": x_max,
+-                    "y_max": y_max
+-                }
++                entry = dict(fragment)
+ 
+-            else:
++                entry["linguistic_group_id"] = group["gid"]
++                entry["group_translated_text"] = text
++                entry["translated_text"] = text if position == 0 else ""
++                entry["linguistic_bounds"] = dict(group["bounds"])
++                entry["status"] = "translated"
+ 
+-                bounds = linguistic_bounds[group_id]
++                render_items.append(entry)
+ 
+-                bounds["x_min"] = min(bounds["x_min"], x_min)
+-                bounds["y_min"] = min(bounds["y_min"], y_min)
+-                bounds["x_max"] = max(bounds["x_max"], x_max)
+-                bounds["y_max"] = max(bounds["y_max"], y_max)
++        return render_items
+ 
+-        for item in translated_items:
++    # ------------------------------------------------------------------
++    # 4. Effacement + insertion du texte
++    # ------------------------------------------------------------------
++    def render_page(self, image_path, render_items, output_path):
++        """Écrit l'image finale dans output_path (extension .png)."""
+ 
+-            group_id = item.get("linguistic_group_id")
++        image_path = Path(image_path)
++        output_path = Path(output_path)
++        output_path.parent.mkdir(parents=True, exist_ok=True)
+ 
+-            if group_id in linguistic_bounds:
+-                item["linguistic_bounds"] = linguistic_bounds[group_id]
++        # Rien à remplacer : l'image est conservée telle quelle
++        if not render_items:
+ 
+-        results = translated_items
++            image = cv2.imread(str(image_path))
+ 
+-        print(
+-            f"{len(results)} texte(s) traduit(s) en "
+-            f"{len(linguistic_bounds)} groupe(s).",
+-            flush=True
+-        )
++            if image is None:
++                raise ValueError(
++                    f"Impossible de charger l'image : {image_path}"
++                )
++
++            if not cv2.imwrite(str(output_path), image):
++                raise RuntimeError(
++                    f"Impossible d'enregistrer l'image : {output_path}"
++                )
++
++            return output_path
+ 
+-        # 5. Masque + suppression du texte original, entièrement en
+-        # mémoire (plus de fichiers temporaires à écrire puis relire)
+         original_bgr, mask = self.mask_generator.generate_mask(
+             image_path,
+-            results
++            render_items
+         )
+ 
+         if mask.any():
+@@ -213,7 +292,6 @@ class TranslationPipeline:
+ 
+         self._check_cancel()
+ 
+-        # 6. Insertion des textes traduits
+         cleaned_image = Image.fromarray(
+             cv2.cvtColor(cleaned_bgr, cv2.COLOR_BGR2RGB)
+         )
+@@ -222,15 +300,44 @@ class TranslationPipeline:
+             cv2.cvtColor(original_bgr, cv2.COLOR_BGR2RGB)
+         )
+ 
+-        final_image_path = output_dir / f"{image_path.stem}.png"
+-
+         self.text_renderer.render(
+             cleaned_image,
+-            results,
+-            final_image_path,
++            render_items,
++            output_path,
+             original_image_path=original_image
+         )
+ 
+-        print(f"Image finale : {final_image_path}", flush=True)
++        return output_path
++
++    # ------------------------------------------------------------------
++    # Image seule : même chaîne que pour un chapitre (1 page, 1 requête)
++    # ------------------------------------------------------------------
++    def process_image(
++        self,
++        image_path,
++        context=None,
++        source_language="English",
++        target_language="German",
++        output_dir="results"
++    ):
++
++        from core.chapter_job import ChapterJob
++
++        job = ChapterJob(
++            self,
++            [image_path],
++            output_dir,
++            source_language,
++            target_language,
++            state_dir=None,
++            context=context
++        )
++
++        result = job.run()
++
++        if result["failed"]:
++            raise RuntimeError(result["failed"][0])
++
++        print(f"Image finale : {result['images'][0]}", flush=True)
+ 
+-        return final_image_path
+\ No newline at end of file
++        return result["images"][0]
+diff --git a/core/text_processor.py b/core/text_processor.py
+index 89ebd93..8182890 100644
+--- a/core/text_processor.py
++++ b/core/text_processor.py
+@@ -69,7 +69,10 @@ class TextProcessor:
+         ):
+             return "narration"
+ 
+-        if normalized in sound_effects:
++        if (
++            normalized in sound_effects
++            or self.looks_like_sound_effect(text)
++        ):
+             return "sound_effect"
+ 
+         words = re.findall(r"[A-Z]+", normalized)
+@@ -96,6 +99,59 @@ class TextProcessor:
+         return "other"
+ 
+ 
++    # Onomatopées / idéophones : ils ne sont ni traduits ni effacés.
++    EXTRA_SOUND_EFFECTS = {
++        "THUMP", "BAM", "BAMM", "BZZ", "BUZZ", "CREAK", "CRACK", "CRUNCH",
++        "DING", "DONG", "FLASH", "FWOOSH", "GRR", "GULP", "HMM", "HMPH",
++        "HUFF", "KRAK", "PLOP", "POP", "RING", "RUMBLE", "SCREECH", "SHH",
++        "SLASH", "SLURP", "SNAP", "SPLAT", "SWISH", "SWOOSH", "TCH", "THWACK",
++        "TICK", "TOCK", "TSK", "VROOM", "WHIRR", "ZAP", "ZOOM"
++    }
++
++    _SOUND_SCRIPTS = (
++        "\u3040-\u30ff"      # hiragana + katakana
++        "\uac00-\ud7af"      # syllabes hangul
++    )
++
++    def looks_like_sound_effect(self, text):
++        """Détecte les cas SÛRS d'onomatopées, sans IA.
++
++        Les autres (la majorité, surtout en japonais, coréen et chinois)
++        sont signalés par l'IA lors de la traduction du chapitre.
++        """
++
++        compact = re.sub(r"[\s!?.,~…ー\-♪♡★☆·・]+", "", text)
++
++        if not compact:
++            return False
++
++        upper = compact.upper()
++
++        if upper in self.EXTRA_SOUND_EFFECTS:
++            return True
++
++        words = text.split()
++
++        # Lettres latines étirées : BOOOM, KRAAAK, SSSH...
++        if (
++            len(words) <= 2
++            and re.fullmatch(r"[A-Za-z]+", compact)
++            and re.search(r"([A-Za-z])\1{2,}", compact)
++        ):
++            return True
++
++        # Kana / hangul : un même signe 3 fois (ドドド, 쿵쿵쿵) ou une
++        # courte syllabe répétée (쿵쿵, 두근두근, ゴゴ)
++        if re.fullmatch(f"[{self._SOUND_SCRIPTS}]+", compact):
++
++            if re.search(r"(.)\1{2,}", compact):
++                return True
++
++            if len(compact) <= 8 and re.fullmatch(r"(.{1,3})\1+", compact):
++                return True
++
++        return False
++
+     def group_nearby_texts(self, processed_texts, threshold=60):
+ 
+         groups = []
+diff --git a/gui/workers.py b/gui/workers.py
+index 515965d..54f7742 100644
+--- a/gui/workers.py
++++ b/gui/workers.py
+@@ -1,3 +1,4 @@
++import json
+ import shutil
+ import threading
+ from pathlib import Path
+@@ -5,11 +6,21 @@ from queue import Queue
+ 
+ from PySide6.QtCore import QThread, Signal
+ 
++from core.chapter_job import ChapterJob
+ from core.pipeline import TranslationPipeline, TranslationCancelled
+ from documents.exporter import export_document
+ from documents.pdf_extractor import extract_document_pages
+ 
+ 
++# Dossier (caché) où est gardé l'état de reprise d'un chapitre
++RESUME_DIRNAME = ".webtoon_resume"
++
++RESUME_HINT = (
++    "La progression est conservée : relancez la même traduction "
++    "(mêmes images, mêmes langues) pour reprendre là où elle s'est arrêtée."
++)
++
++
+ # Codes de langue utilisés dans les métadonnées du CBZ (ComicInfo.xml)
+ LANGUAGE_CODES = {
+     "English": "en",
+@@ -57,6 +68,9 @@ class TranslationWorker(QThread):
+         self.completed_images = 0
+         self.cancel_note = ""
+ 
++        # True pendant un travail dont l'état de reprise est conservé
++        self.resume_possible = False
++
+     def update_font(self, font_path):
+         self.tasks.put(("font", font_path, None, None, None))
+ 
+@@ -168,6 +182,106 @@ class TranslationWorker(QThread):
+ 
+         self.cancel_note = " ".join(parts)
+ 
++    # ------------------------------------------------------------------
++    # Outils communs aux modes chapitre / lots / documents
++    # ------------------------------------------------------------------
++    def _job_callback(self, source_language, page_count, on_progress, label=""):
++        """Adapte la progression de ChapterJob aux signaux de l'interface.
++
++        on_progress(pages_équivalentes, dernière_image) émet le signal
++        propre au mode. Le statut (OCR, traduction...) est émis ensuite
++        pour rester visible sur le bouton.
++        """
++
++        def callback(done, total_units, phase, current, count, last):
++
++            if phase == "load_ocr":
++                self.status_signal.emit(
++                    f"{label}Chargement de l'OCR ({source_language})..."
++                )
++                return
++
++            equivalent = 0
++
++            if total_units:
++                equivalent = min(
++                    page_count,
++                    int(done / total_units * page_count)
++                )
++
++            on_progress(equivalent, last)
++
++            if phase == "ocr":
++                self.status_signal.emit(f"{label}OCR : {current}/{count}")
++
++            elif phase == "translate" and current < count:
++
++                if count > 1:
++                    self.status_signal.emit(
++                        f"{label}Traduction : requête {current + 1}/{count}"
++                    )
++                else:
++                    self.status_signal.emit(
++                        f"{label}Traduction du chapitre..."
++                    )
++
++        return callback
++
++    def _extract_pages(self, source, pages_dir, prefix):
++        """Décompose un PDF / CBZ en images, ou réutilise une extraction
++        déjà complète (cas d'une reprise)."""
++
++        source = Path(source)
++        pages_dir = Path(pages_dir)
++
++        marker = pages_dir / ".extracted.json"
++
++        stat = source.stat()
++        signature = {"size": stat.st_size, "mtime": int(stat.st_mtime)}
++
++        if marker.exists():
++
++            try:
++                data = json.loads(marker.read_text(encoding="utf-8"))
++            except (OSError, ValueError):
++                data = None
++
++            if data and data.get("signature") == signature:
++
++                pages = [pages_dir / name for name in data.get("pages", [])]
++
++                if pages and all(page.exists() for page in pages):
++
++                    self.status_signal.emit(
++                        f"{prefix}Pages déjà extraites, reprise..."
++                    )
++
++                    return pages
++
++        shutil.rmtree(pages_dir, ignore_errors=True)
++
++        self.status_signal.emit(f"{prefix}Extraction des pages...")
++
++        def on_extract(current, total):
++            self._check_cancel()
++            self.status_signal.emit(f"{prefix}Extraction : {current}/{total}")
++
++        pages = extract_document_pages(
++            source,
++            pages_dir,
++            progress_callback=on_extract
++        )
++
++        marker.write_text(
++            json.dumps({
++                "signature": signature,
++                "pages": [Path(page).name for page in pages]
++            }),
++            encoding="utf-8"
++        )
++
++        return [Path(page) for page in pages]
++
+     def _process_document(
+         self,
+         source,
+@@ -179,10 +293,13 @@ class TranslationWorker(QThread):
+         document_index,
+         document_count
+     ):
+-        """PDF/CBZ -> pages -> traduction -> images, CBZ ou PDF.
++        """PDF/CBZ -> pages -> traduction du chapitre -> images, CBZ ou PDF.
+ 
+         Traite UN document et retourne un dictionnaire de résultats.
+-        Ne touche pas à l'interface, sauf pour la progression.
++        Si le travail est interrompu (arrêt, erreur), les pages extraites
++        et l'état de reprise restent dans <sortie>/_work/<nom> : relancer
++        la même traduction reprend où elle s'est arrêtée. Ce dossier n'est
++        supprimé qu'une fois le document terminé.
+         """
+ 
+         source = Path(source)
+@@ -195,79 +312,63 @@ class TranslationWorker(QThread):
+         work_root = output_dir / "_work"
+         work_dir = work_root / name
+         pages_dir = work_dir / "pages"
++        state_dir = work_dir / "state"
+ 
+         if output_format == "images":
+             translated_dir = output_dir / name
+         else:
+             translated_dir = work_dir / "translated"
+ 
+-        try:
+-
+-            # 1. Décomposition en images
+-            self.status_signal.emit(f"{prefix}Extraction des pages...")
++        finished = False
+ 
+-            def on_extract(current, total):
+-                self._check_cancel()
+-                self.status_signal.emit(
+-                    f"{prefix}Extraction : {current}/{total}"
+-                )
++        try:
+ 
+-            pages = extract_document_pages(
+-                source,
+-                pages_dir,
+-                progress_callback=on_extract
+-            )
++            # 1. Décomposition en images (ou réutilisation)
++            pages = self._extract_pages(source, pages_dir, prefix)
+ 
+-            # 2. Traduction page par page
+             translated_dir.mkdir(parents=True, exist_ok=True)
+ 
+             total = len(pages)
+-            final_images = []
+-            successful = 0
+-            failed = []
+-            last_result = ""
+-
+-            for index, page in enumerate(pages, start=1):
+-
+-                self._check_cancel()
+-
+-                try:
+-
+-                    result = self.pipeline.process_image(
+-                        page,
+-                        source_language=source_language,
+-                        target_language=target_language,
+-                        output_dir=translated_dir
+-                    )
+-
+-                    final_images.append(Path(result))
+-                    successful += 1
+-                    if output_format == "images":
+-                        self.completed_images += 1
+-                    last_result = str(result)
+-
+-                except TranslationCancelled:
+-                    raise
+-
+-                except Exception as error:
+-
+-                    # La page d'origine est conservée pour que le
+-                    # document final reste complet
+-                    kept_page = translated_dir / page.name
+-                    shutil.copy2(page, kept_page)
+-                    final_images.append(kept_page)
+-
+-                    failed.append(f"- {source.name} / {page.name} : {error}")
+-
+-                    print(f"ERREUR sur {page} : {error}", flush=True)
+ 
++            def on_progress(equivalent, last):
+                 self.document_progress_signal.emit(
+                     document_index,
+                     document_count,
+-                    index,
++                    equivalent,
++                    total,
++                    last
++                )
++
++            # 2. OCR, traduction du chapitre entier, rendu
++            self.resume_possible = True
++
++            job = ChapterJob(
++                self.pipeline,
++                pages,
++                translated_dir,
++                source_language,
++                target_language,
++                state_dir=state_dir,
++                progress_callback=self._job_callback(
++                    source_language,
+                     total,
+-                    last_result
++                    on_progress,
++                    prefix
+                 )
++            )
++
++            result = job.run()
++
++            final_images = result["images"]
++            failed = [
++                f"- {source.name} / {line[2:]}"
++                for line in result["failed"]
++            ]
++            successful = total - len(failed)
++            last_result = result["last_result"]
++
++            if output_format == "images":
++                self.completed_images += successful
+ 
+             # 3. Réassemblage
+             if output_format == "images":
+@@ -284,6 +385,9 @@ class TranslationWorker(QThread):
+                     language=LANGUAGE_CODES.get(target_language)
+                 )
+ 
++            finished = True
++            self.resume_possible = False
++
+             return {
+                 "exported": str(exported),
+                 "last_result": last_result,
+@@ -293,13 +397,16 @@ class TranslationWorker(QThread):
+ 
+         finally:
+ 
+-            # Suppression des fichiers de travail
+-            shutil.rmtree(work_dir, ignore_errors=True)
++            # Les fichiers de travail ne sont supprimés qu'en cas de
++            # réussite : sinon ils servent à la reprise
++            if finished:
+ 
+-            try:
+-                work_root.rmdir()
+-            except OSError:
+-                pass
++                shutil.rmtree(work_dir, ignore_errors=True)
++
++                try:
++                    work_root.rmdir()
++                except OSError:
++                    pass
+ 
+     def _run_documents(
+         self,
+@@ -364,7 +471,10 @@ class TranslationWorker(QThread):
+             except Exception as error:
+ 
+                 documents_failed += 1
+-                details.append(f"- {source.name} : {error}")
++                details.append(
++                    f"- {source.name} : {error} "
++                    "(progression conservée, relancez pour reprendre)"
++                )
+ 
+                 print(f"ERREUR sur le document {source} : {error}", flush=True)
+ 
+@@ -430,6 +540,7 @@ class TranslationWorker(QThread):
+                 self.cancel_event.clear()
+                 self.completed_images = 0
+                 self.cancel_note = ""
++                self.resume_possible = False
+                 self.task_started_signal.emit()
+ 
+             try:
+@@ -463,69 +574,42 @@ class TranslationWorker(QThread):
+                 elif task_type == "chapter":
+ 
+                     total = len(data)
+-                    last_result = ""
+-
+-                    successful = 0
+-                    failed = []
+ 
+-                    for index, image_path in enumerate(data, start=1):
++                    def on_chapter_progress(equivalent, last):
++                        self.progress_signal.emit(equivalent, total, last)
+ 
+-                        self._check_cancel()
++                    self.resume_possible = True
+ 
+-                        print(
+-                            f"Traduction de l'image {index}/{total} : {image_path}",
+-                            flush=True
++                    job = ChapterJob(
++                        self.pipeline,
++                        data,
++                        output_dir,
++                        source_language,
++                        target_language,
++                        state_dir=Path(output_dir) / RESUME_DIRNAME,
++                        progress_callback=self._job_callback(
++                            source_language,
++                            total,
++                            on_chapter_progress
+                         )
++                    )
+ 
+-                        try:
+-
+-                            result = self.pipeline.process_image(
+-                                image_path,
+-                                source_language=source_language,
+-                                target_language=target_language,
+-                                output_dir=output_dir
+-                            )
+-
+-                            successful += 1
+-                            self.completed_images += 1
+-                            last_result = str(result)
+-
+-                        except TranslationCancelled:
+-                            raise
+-
+-                        except Exception as error:
+-
+-                            failed.append({
+-                                "image": str(image_path),
+-                                "error": str(error)
+-                            })
+-
+-                            print(
+-                                f"ERREUR sur {image_path} : {error}",
+-                                flush=True
+-                            )
++                    result = job.run()
+ 
+-                        self.progress_signal.emit(
+-                            index,
+-                            total,
+-                            last_result
+-                        )
++                    self.resume_possible = False
+ 
+-                    failed_details = "\n".join(
+-                        f"- {item['image']} : {item['error']}"
+-                        for item in failed
+-                    )
++                    failed = result["failed"]
++                    successful = total - len(failed)
+ 
+-                    if not failed_details:
+-                        failed_details = "Aucune erreur."
++                    self.completed_images += successful
+ 
+                     self.chapter_report_signal.emit(
+                         successful,
+                         len(failed),
+-                        failed_details
++                        "\n".join(failed) if failed else "Aucune erreur."
+                     )
+ 
+-                    self.chapter_finished_signal.emit(last_result)
++                    self.chapter_finished_signal.emit(result["last_result"])
+ 
+                 elif task_type == "documents":
+ 
+@@ -555,55 +639,92 @@ class TranslationWorker(QThread):
+ 
+                         chapter_output_dir = Path(output_dir) / chapter_name
+                         chapter_output_dir.mkdir(parents=True, exist_ok=True)
++
+                         print(
+                             f"\nTraitement du chapitre {chapter_index}/{total_chapters}",
+                             flush=True
+                         )
+ 
+-                        chapter_successful = 0
+-                        chapter_failed = []
++                        chapter_total = len(chapter_images)
++                        already_processed = processed_images
+ 
+-                        for image_path in chapter_images:
++                        def on_batch_progress(
++                            equivalent,
++                            last,
++                            offset=already_processed,
++                            chapter_number=chapter_index
++                        ):
++                            self.batch_progress_signal.emit(
++                                offset + equivalent,
++                                total_images,
++                                chapter_number,
++                                total_chapters
++                            )
+ 
+-                            self._check_cancel()
++                        label = f"Chapitre {chapter_index}/{total_chapters} — "
+ 
+-                            try:
++                        try:
+ 
+-                                self.pipeline.process_image(
+-                                    image_path,
+-                                    source_language=source_language,
+-                                    target_language=target_language,
+-                                    output_dir=chapter_output_dir
++                            self.resume_possible = True
++
++                            job = ChapterJob(
++                                self.pipeline,
++                                chapter_images,
++                                chapter_output_dir,
++                                source_language,
++                                target_language,
++                                state_dir=chapter_output_dir / RESUME_DIRNAME,
++                                progress_callback=self._job_callback(
++                                    source_language,
++                                    chapter_total,
++                                    on_batch_progress,
++                                    label
+                                 )
++                            )
+ 
+-                                chapter_successful += 1
+-                                total_successful_images += 1
+-                                self.completed_images += 1
+-
+-                            except TranslationCancelled:
+-                                raise
++                            result = job.run()
+ 
+-                            except Exception as error:
++                            self.resume_possible = False
+ 
+-                                chapter_failed.append(
+-                                    f"{image_path} : {error}"
+-                                )
+-                                total_failed_images += 1
++                        except TranslationCancelled:
++                            raise
+ 
+-                                print(
+-                                    f"ERREUR : {image_path} : {error}",
+-                                    flush=True
+-                                )
++                        except Exception as error:
+ 
+-                            processed_images += 1
++                            # Un chapitre en erreur n'arrête pas les suivants
++                            total_failed_images += chapter_total
++                            failed_chapters.append(
++                                f"Chapitre {chapter_index} : {error} "
++                                "(progression conservée, relancez pour "
++                                "reprendre)"
++                            )
+ 
+-                            self.batch_progress_signal.emit(
+-                                processed_images,
+-                                total_images,
+-                                chapter_index,
+-                                total_chapters
++                            print(
++                                f"ERREUR sur le chapitre {chapter_index} : "
++                                f"{error}",
++                                flush=True
+                             )
+ 
++                            processed_images += chapter_total
++
++                            continue
++
++                        chapter_failed = result["failed"]
++                        chapter_successful = chapter_total - len(chapter_failed)
++
++                        total_successful_images += chapter_successful
++                        total_failed_images += len(chapter_failed)
++                        self.completed_images += chapter_successful
++
++                        processed_images += chapter_total
++
++                        self.batch_progress_signal.emit(
++                            processed_images,
++                            total_images,
++                            chapter_index,
++                            total_chapters
++                        )
++
+                         if chapter_failed:
+                             failed_chapters.append(
+                                 f"Chapitre {chapter_index} : "
+@@ -614,18 +735,21 @@ class TranslationWorker(QThread):
+                             successful_chapters += 1
+ 
+                     details = "\n".join(failed_chapters)
++
+                     if not details:
+                         details = "Aucune erreur."
++
+                     print(
+                         f"\nLots terminés : {successful_chapters} chapitres réussis, "
+                         f"{len(failed_chapters)} chapitres avec erreurs.",
+                         flush=True
+                     )
++
+                     self.batch_finished_signal.emit(
+-                    successful_chapters,
+-                    len(failed_chapters),
+-                    total_successful_images,
+-                    total_failed_images,
++                        successful_chapters,
++                        len(failed_chapters),
++                        total_successful_images,
++                        total_failed_images,
+                         details
+                     )
+ 
+@@ -643,10 +767,23 @@ class TranslationWorker(QThread):
+                 if self.cancel_note:
+                     message += f"\n\n{self.cancel_note}"
+ 
++                if self.resume_possible:
++                    message += f"\n\n{RESUME_HINT}"
++
++                self.resume_possible = False
++
+                 self.cancelled_signal.emit(message)
+ 
+             except Exception as error:
+-                self.error_signal.emit(str(error))
++
++                message = str(error)
++
++                if self.resume_possible:
++                    message += f"\n\n{RESUME_HINT}"
++
++                self.resume_possible = False
++
++                self.error_signal.emit(message)
+ 
+             finally:
+                 if is_job:
+diff --git a/ocr/detector.py b/ocr/detector.py
+index 0bcae69..27eb2a3 100644
+--- a/ocr/detector.py
++++ b/ocr/detector.py
+@@ -5,6 +5,34 @@ import cv2
+ from paddleocr import PaddleOCR
+ 
+ 
++# Langue choisie dans l'interface -> code de langue de PaddleOCR
++OCR_LANGUAGE_CODES = {
++    "English": "en",
++    "French": "fr",
++    "German": "german",
++    "Spanish": "es",
++    "Italian": "it",
++    "Japanese": "japan",
++    "Korean": "korean",
++    "Chinese": "ch"
++}
++
++
++def ocr_language_code(language):
++    """Retourne le code PaddleOCR d'une langue (« Korean » -> « korean »).
++
++    Un code PaddleOCR déjà valide (« en », « korean »...) est accepté tel quel.
++    """
++
++    if language in OCR_LANGUAGE_CODES:
++        return OCR_LANGUAGE_CODES[language]
++
++    if language in OCR_LANGUAGE_CODES.values():
++        return language
++
++    raise ValueError(f"Langue OCR non prise en charge : {language}")
++
++
+ class TextDetector:
+ 
+     def __init__(
+@@ -12,7 +40,8 @@ class TextDetector:
+         tile_height=1500,
+         overlap=180,
+         fast_detection=True,
+-        cpu_threads=None
++        cpu_threads=None,
++        language="English"
+     ):
+         """
+         tile_height : hauteur maximale d'une tuile envoyée à l'OCR (pixels).
+@@ -23,12 +52,18 @@ class TextDetector:
+         fast_detection : utilise le modèle de détection « mobile », plus
+                       léger et nettement plus rapide sur CPU.
+         cpu_threads : nombre de threads CPU (par défaut : jusqu'à 8).
++        language    : langue du texte à lire (« English », « Korean »...).
++                      Une instance de TextDetector lit UNE langue ; le
++                      pipeline en crée une par langue, à la demande.
+         """
+ 
+         if overlap >= tile_height:
+             raise ValueError("overlap doit être inférieur à tile_height.")
+ 
+-        print("Initialisation du détecteur OCR...")
++        self.language = language
++        self.lang_code = ocr_language_code(language)
++
++        print(f"Initialisation du détecteur OCR ({language})...")
+ 
+         self.tile_height = tile_height
+         self.overlap = overlap
+@@ -38,7 +73,7 @@ class TextDetector:
+         self.image_height = 0
+ 
+         base_options = {
+-            "lang": "en",
++            "lang": self.lang_code,
+             "use_doc_orientation_classify": False,
+             "use_doc_unwarping": False,
+             "use_textline_orientation": False
+@@ -67,7 +102,7 @@ class TextDetector:
+ 
+             self.ocr = PaddleOCR(**base_options)
+ 
+-        print("Détecteur OCR prêt.")
++        print(f"Détecteur OCR prêt ({language}).")
+ 
+     # ------------------------------------------------------------------
+     # OCR d'un tableau d'image (une tuile)
+diff --git a/translation/ai_manager.py b/translation/ai_manager.py
+index 5a62f53..631a480 100644
+--- a/translation/ai_manager.py
++++ b/translation/ai_manager.py
+@@ -27,6 +27,8 @@ from pathlib import Path
+ 
+ from dotenv import load_dotenv
+ 
++from core.errors import TranslationCancelled
++
+ 
+ # Racine du projet : translation/ai_manager.py -> dossier parent du dossier parent
+ PROJECT_ROOT = Path(__file__).resolve().parent.parent
+@@ -352,7 +354,20 @@ class AIManager:
+     # Génération
+     # ------------------------------------------------------------------
+ 
+-    def generate(self, prompt, temperature=0.2, json_mode=False):
++    def generate(
++        self,
++        prompt,
++        temperature=0.2,
++        json_mode=False,
++        cancel_check=None
++    ):
++        """Envoie le prompt au premier fournisseur disponible.
++
++        cancel_check : fonction sans argument qui renvoie True quand
++        l'utilisateur demande l'arrêt. Si elle est fournie, la requête
++        est interrompue en moins d'une demi-seconde (lève
++        TranslationCancelled).
++        """
+ 
+         self._reload_if_changed()
+ 
+@@ -378,10 +393,15 @@ class AIManager:
+ 
+         for index, provider in enumerate(queue):
+ 
++            if cancel_check and cancel_check():
++                raise TranslationCancelled(
++                    "Traduction arrêtée par l'utilisateur."
++                )
++
+             print(f"Requête envoyée à {provider['name']}...", flush=True)
+ 
+             result, error_message = self._try_provider(
+-                provider, prompt, temperature, json_mode
++                provider, prompt, temperature, json_mode, cancel_check
+             )
+ 
+             if result is not None:
+@@ -406,7 +426,14 @@ class AIManager:
+             + "\n".join(f"- {message}" for message in errors)
+         )
+ 
+-    def _try_provider(self, provider, prompt, temperature, json_mode):
++    def _try_provider(
++        self,
++        provider,
++        prompt,
++        temperature,
++        json_mode,
++        cancel_check=None
++    ):
+         """Essaie un fournisseur (3 tentatives max).
+ 
+         Retourne (texte, None) en cas de succès, (None, message) sinon.
+@@ -417,7 +444,15 @@ class AIManager:
+         for attempt in range(3):
+ 
+             try:
+-                result = self._call(provider, prompt, temperature, json_mode)
++                result = self._run_cancellable(
++                    lambda: self._call(
++                        provider, prompt, temperature, json_mode
++                    ),
++                    cancel_check
++                )
++
++            except TranslationCancelled:
++                raise
+ 
+             except Exception as error:
+ 
+@@ -450,7 +485,7 @@ class AIManager:
+                         flush=True
+                     )
+ 
+-                    time.sleep(delay)
++                    self._sleep(delay, cancel_check)
+                     continue
+ 
+                 self._pause(provider, kind)
+@@ -474,6 +509,68 @@ class AIManager:
+ 
+         return None, f"{name} : échec après plusieurs tentatives"
+ 
++    # ------------------------------------------------------------------
++    # Annulation : attente et requête interruptibles
++    # ------------------------------------------------------------------
++
++    @staticmethod
++    def _sleep(seconds, cancel_check=None):
++        """Attend `seconds` secondes, par tranches de 0,2 s, en surveillant
++        l'arrêt demandé par l'utilisateur."""
++
++        end = time.time() + seconds
++
++        while True:
++
++            if cancel_check and cancel_check():
++                raise TranslationCancelled(
++                    "Traduction arrêtée par l'utilisateur."
++                )
++
++            remaining = end - time.time()
++
++            if remaining <= 0:
++                return
++
++            time.sleep(min(0.2, remaining))
++
++    @staticmethod
++    def _run_cancellable(function, cancel_check=None):
++        """Exécute `function` (un appel réseau bloquant) dans un thread et
++        rend la main dès que l'arrêt est demandé.
++
++        La requête déjà partie ne peut pas être « rappelée » : elle se
++        termine toute seule en arrière-plan et son résultat est ignoré.
++        """
++
++        if cancel_check is None:
++            return function()
++
++        box = {}
++
++        def target():
++            try:
++                box["value"] = function()
++            except BaseException as error:
++                box["error"] = error
++
++        thread = threading.Thread(target=target, daemon=True)
++        thread.start()
++
++        while thread.is_alive():
++
++            thread.join(0.2)
++
++            if thread.is_alive() and cancel_check():
++                raise TranslationCancelled(
++                    "Traduction arrêtée par l'utilisateur."
++                )
++
++        if "error" in box:
++            raise box["error"]
++
++        return box["value"]
++
+     def _call(self, provider, prompt, temperature, json_mode):
+         """Un seul appel réseau, selon le type de fournisseur."""
+ 
+diff --git a/translation/chapter_translator.py b/translation/chapter_translator.py
+new file mode 100644
+index 0000000..80752e2
+--- /dev/null
++++ b/translation/chapter_translator.py
+@@ -0,0 +1,507 @@
++"""Traduction d'un chapitre entier en une seule requête IA.
++
++Principe
++--------
++- Le regroupement des fragments OCR en bulles est fait EN LOCAL, page par
++  page (core/pipeline.py : build_groups), sans IA.
++- Ce module reçoit la liste de tous les groupes du chapitre, les envoie à
++  l'IA dans UNE requête, puis renvoie la traduction de chaque groupe.
++- Si le chapitre dépasse le budget de jetons, il est découpé en lots de
++  pages entières (jamais au milieu d'une page). Chaque lot est enregistré
++  sur disque dès qu'il est traduit : en cas d'arrêt, la reprise ne paie
++  pas deux fois les lots déjà faits.
++- Les onomatopées et idéophones ne sont jamais traduits : l'IA les signale
++  (« sfx ») et ils restent tels quels dans l'image.
++
++Format d'un groupe en entrée (dictionnaire) :
++    {"uid": "001.png#3", "page": 1, "text": "...", "category": "dialogue",
++     "x": 42, "y": 17}          # x, y : centre du groupe en % de la page
++
++Résultat : {uid: {"text": "traduction" | None, "sfx": bool,
++                  "missing": bool (facultatif)}}
++"""
++
++import hashlib
++import json
++import os
++from collections import OrderedDict
++from pathlib import Path
++
++from core.errors import TranslationCancelled
++from translation.ai_manager import get_ai_manager
++
++
++class ChapterTranslator:
++
++    # Limite haute du budget d'un lot (en jetons estimés). Le budget réel
++    # est réduit si un fournisseur a un max_tokens de sortie plus petit
++    # (voir effective_budget).
++    DEFAULT_MAX_TOKENS = 20000
++
++    def __init__(
++        self,
++        ai_manager=None,
++        max_tokens=DEFAULT_MAX_TOKENS,
++        cancel_check=None
++    ):
++
++        self.ai_manager = ai_manager or get_ai_manager()
++        self.max_tokens = max_tokens
++        self.cancel_check = cancel_check
++
++    # ------------------------------------------------------------------
++    # Outils
++    # ------------------------------------------------------------------
++    def _check_cancel(self):
++
++        if self.cancel_check and self.cancel_check():
++            raise TranslationCancelled(
++                "Traduction arrêtée par l'utilisateur."
++            )
++
++    @staticmethod
++    def estimate_tokens(text):
++        """Estimation grossière : ~3,5 caractères latins par jeton,
++        ~1,2 jeton par caractère CJK / hangul / kana."""
++
++        latin = sum(1 for char in text if ord(char) < 0x250)
++        other = len(text) - latin
++
++        return int(latin / 3.5 + other * 1.2) + 1
++
++    def effective_budget(self):
++        """Budget d'un lot en jetons.
++
++        La réponse de l'IA contient à peu près autant de jetons que le
++        texte envoyé. Si le plus petit max_tokens (sortie) parmi les
++        fournisseurs est de 4096 (valeur par défaut), un lot de plus de
++        ~2800 jetons risquerait d'être coupé en plein JSON. On s'adapte
++        donc au fournisseur le plus limité.
++        """
++
++        limits = []
++
++        for provider in getattr(self.ai_manager, "providers", []):
++
++            try:
++                limits.append(int(provider.get("max_tokens", 4096)))
++            except (TypeError, ValueError, AttributeError):
++                limits.append(4096)
++
++        if not limits:
++            return self.max_tokens
++
++        return max(500, min(self.max_tokens, int(min(limits) * 0.7)))
++
++    # ------------------------------------------------------------------
++    # Découpage en lots (pages entières)
++    # ------------------------------------------------------------------
++    def split_batches(self, groups, budget=None):
++
++        budget = budget or self.effective_budget()
++
++        pages = OrderedDict()
++
++        for group in groups:
++            pages.setdefault(group["page"], []).append(group)
++
++        batches = []
++        current = []
++        current_cost = 0
++
++        for page_groups in pages.values():
++
++            cost = sum(
++                self.estimate_tokens(group["text"]) + 14
++                for group in page_groups
++            )
++
++            if current and current_cost + cost > budget:
++                batches.append(current)
++                current = []
++                current_cost = 0
++
++            current.extend(page_groups)
++            current_cost += cost
++
++        if current:
++            batches.append(current)
++
++        return batches
++
++    # ------------------------------------------------------------------
++    # Prompt
++    # ------------------------------------------------------------------
++    def _build_prompt(
++        self,
++        rows,
++        context,
++        source_language,
++        target_language,
++        previous_lines
++    ):
++
++        data = json.dumps(
++            rows,
++            ensure_ascii=False,
++            separators=(",", ":")
++        )
++
++        context_block = f"\nStory context: {context}\n" if context else ""
++
++        previous_block = ""
++
++        if previous_lines:
++            previous_block = (
++                "\nLines already translated just before this batch (for "
++                "continuity of tone and names only; do NOT output them):\n"
++                + json.dumps(previous_lines, ensure_ascii=False)
++                + "\n"
++            )
++
++        return f"""You are a professional webtoon/manga translator.
++
++Below are the text units of a chapter, in reading order, as rows:
++[id, page, x%, y%, category_hint, text]
++Each row is ONE speech bubble, narration box or caption, already grouped
++by a program. (x%, y%) is its centre on the page; category_hint comes from
++simple heuristics, "other" means unknown.
++{context_block}{previous_block}
++Translate every row from {source_language} to {target_language}.
++
++RULES
++- Translate each row independently, but keep the dialogue flow, the tone
++  and the spelling of character names consistent across rows and pages.
++- Natural, fluent, idiomatic {target_language}; never word for word.
++- Match the register and the emotion of the speaker; keep the punctuation.
++- The OCR may contain mistakes: fix the obvious ones, keep proper names.
++- Do not add or remove information. Keep each translation short enough to
++  fit in a bubble.
++- SOUND EFFECTS: if a row is a sound effect, an onomatopoeia or an
++  ideophone (including stylised text that is part of the artwork), do NOT
++  translate it: answer {{"id":N,"sfx":true}} for that row.
++- Every id must appear exactly once in the answer; never invent an id.
++- Answer with JSON only, no comment, no Markdown.
++
++ROWS:
++{data}
++
++ANSWER FORMAT:
++{{"translations":[{{"id":1,"text":"translation"}},{{"id":2,"sfx":true}}]}}"""
++
++    # ------------------------------------------------------------------
++    # Un appel IA pour une liste de lignes
++    # ------------------------------------------------------------------
++    def _request(
++        self,
++        rows,
++        context,
++        source_language,
++        target_language,
++        previous_lines
++    ):
++        """Retourne ({id: résultat}, [identifiants manquants])."""
++
++        prompt = self._build_prompt(
++            rows,
++            context,
++            source_language,
++            target_language,
++            previous_lines
++        )
++
++        expected = {row[0] for row in rows}
++        last_error = None
++
++        for attempt in range(2):
++
++            self._check_cancel()
++
++            response_text = self.ai_manager.generate(
++                prompt,
++                temperature=0.2,
++                json_mode=True,
++                cancel_check=self.cancel_check
++            )
++
++            try:
++
++                payload = json.loads(response_text)
++                entries = payload["translations"]
++
++                if not isinstance(entries, list):
++                    raise ValueError("Format de traductions invalide.")
++
++                parsed = {}
++
++                for entry in entries:
++
++                    row_id = entry["id"]
++
++                    if isinstance(row_id, str) and row_id.strip().isdigit():
++                        row_id = int(row_id.strip())
++
++                    if row_id not in expected or row_id in parsed:
++                        continue
++
++                    if entry.get("sfx") is True:
++                        parsed[row_id] = {"text": None, "sfx": True}
++                        continue
++
++                    text = entry.get("text")
++
++                    if isinstance(text, str) and text.strip():
++                        parsed[row_id] = {
++                            "text": text.strip(),
++                            "sfx": False
++                        }
++
++                if not parsed:
++                    raise ValueError("Aucune traduction exploitable.")
++
++                return parsed, sorted(expected - set(parsed))
++
++            except (ValueError, KeyError, TypeError, AttributeError) as error:
++
++                last_error = error
++
++                print(
++                    f"Réponse du chapitre invalide (essai {attempt + 1}/2) : "
++                    f"{error}",
++                    flush=True
++                )
++
++        raise ValueError(
++            f"Réponse de traduction du chapitre invalide : {last_error}"
++        )
++
++    # ------------------------------------------------------------------
++    # Un lot
++    # ------------------------------------------------------------------
++    def _translate_batch(
++        self,
++        batch,
++        context,
++        source_language,
++        target_language,
++        previous_lines
++    ):
++
++        rows = []
++        uid_by_id = {}
++
++        for number, group in enumerate(batch, start=1):
++
++            uid_by_id[number] = group["uid"]
++
++            rows.append([
++                number,
++                group["page"],
++                group.get("x", 0),
++                group.get("y", 0),
++                group.get("category", "other"),
++                group["text"]
++            ])
++
++        parsed, missing = self._request(
++            rows,
++            context,
++            source_language,
++            target_language,
++            previous_lines
++        )
++
++        # Lignes oubliées : un seul rattrapage, limité à elles
++        if missing:
++
++            print(
++                f"{len(missing)} ligne(s) oubliée(s), requête de "
++                "rattrapage...",
++                flush=True
++            )
++
++            retry_rows = [row for row in rows if row[0] in set(missing)]
++
++            try:
++                extra, missing = self._request(
++                    retry_rows,
++                    context,
++                    source_language,
++                    target_language,
++                    previous_lines
++                )
++                parsed.update(extra)
++
++            except TranslationCancelled:
++                raise
++
++            except (ValueError, RuntimeError) as error:
++                print(f"Rattrapage impossible : {error}", flush=True)
++
++        results = {}
++
++        for number, uid in uid_by_id.items():
++
++            if number in parsed:
++                results[uid] = parsed[number]
++            else:
++                # Texte original conservé dans l'image (rien n'est perdu)
++                results[uid] = {
++                    "text": None,
++                    "sfx": False,
++                    "missing": True
++                }
++
++        return results
++
++    # ------------------------------------------------------------------
++    # Points de reprise (un fichier JSON par lot)
++    # ------------------------------------------------------------------
++    @staticmethod
++    def _signature(batch, source_language, target_language, context):
++
++        raw = json.dumps(
++            [
++                [group["uid"], group["text"]]
++                for group in batch
++            ] + [source_language, target_language, context or ""],
++            ensure_ascii=False
++        )
++
++        return hashlib.sha1(raw.encode("utf-8")).hexdigest()
++
++    @staticmethod
++    def _batch_file(checkpoint_dir, index):
++
++        return Path(checkpoint_dir) / f"batch_{index:03d}.json"
++
++    def _load_batch(self, checkpoint_dir, index, signature):
++
++        if not checkpoint_dir:
++            return None
++
++        path = self._batch_file(checkpoint_dir, index)
++
++        if not path.exists():
++            return None
++
++        try:
++            data = json.loads(path.read_text(encoding="utf-8"))
++        except (OSError, ValueError):
++            return None
++
++        if data.get("signature") != signature:
++            return None
++
++        return data.get("results")
++
++    def _save_batch(self, checkpoint_dir, index, signature, results):
++
++        if not checkpoint_dir:
++            return
++
++        path = self._batch_file(checkpoint_dir, index)
++        path.parent.mkdir(parents=True, exist_ok=True)
++
++        temporary = path.with_suffix(".tmp")
++
++        temporary.write_text(
++            json.dumps(
++                {"signature": signature, "results": results},
++                ensure_ascii=False
++            ),
++            encoding="utf-8"
++        )
++
++        os.replace(temporary, path)
++
++    # ------------------------------------------------------------------
++    # Point d'entrée
++    # ------------------------------------------------------------------
++    def translate(
++        self,
++        groups,
++        context=None,
++        source_language="English",
++        target_language="French",
++        checkpoint_dir=None,
++        progress_callback=None
++    ):
++        """Traduit tous les groupes du chapitre.
++
++        progress_callback(lots_terminés, total_lots) est appelé avant
++        chaque lot et à la fin.
++        """
++
++        if not groups:
++            return {}
++
++        batches = self.split_batches(groups)
++
++        print(
++            f"Traduction du chapitre : {len(groups)} groupe(s), "
++            f"{len(batches)} requête(s) (budget "
++            f"{self.effective_budget()} jetons).",
++            flush=True
++        )
++
++        results = {}
++        previous_lines = []
++
++        for index, batch in enumerate(batches, start=1):
++
++            self._check_cancel()
++
++            if progress_callback:
++                progress_callback(index - 1, len(batches))
++
++            signature = self._signature(
++                batch,
++                source_language,
++                target_language,
++                context
++            )
++
++            batch_results = self._load_batch(
++                checkpoint_dir,
++                index,
++                signature
++            )
++
++            if batch_results is not None:
++                print(
++                    f"Lot {index}/{len(batches)} repris depuis le disque.",
++                    flush=True
++                )
++
++            else:
++                batch_results = self._translate_batch(
++                    batch,
++                    context,
++                    source_language,
++                    target_language,
++                    previous_lines
++                )
++
++                self._save_batch(
++                    checkpoint_dir,
++                    index,
++                    signature,
++                    batch_results
++                )
++
++            results.update(batch_results)
++
++            for group in batch:
++
++                text = batch_results.get(group["uid"], {}).get("text")
++
++                if text:
++                    previous_lines.append(text)
++
++            previous_lines = previous_lines[-10:]
++
++        if progress_callback:
++            progress_callback(len(batches), len(batches))
++
++        return results
+-- 
+2.43.0
+

@@ -5,6 +5,34 @@ import cv2
 from paddleocr import PaddleOCR
 
 
+# Langue choisie dans l'interface -> code de langue de PaddleOCR
+OCR_LANGUAGE_CODES = {
+    "English": "en",
+    "French": "fr",
+    "German": "german",
+    "Spanish": "es",
+    "Italian": "it",
+    "Japanese": "japan",
+    "Korean": "korean",
+    "Chinese": "ch"
+}
+
+
+def ocr_language_code(language):
+    """Retourne le code PaddleOCR d'une langue (« Korean » -> « korean »).
+
+    Un code PaddleOCR déjà valide (« en », « korean »...) est accepté tel quel.
+    """
+
+    if language in OCR_LANGUAGE_CODES:
+        return OCR_LANGUAGE_CODES[language]
+
+    if language in OCR_LANGUAGE_CODES.values():
+        return language
+
+    raise ValueError(f"Langue OCR non prise en charge : {language}")
+
+
 class TextDetector:
 
     def __init__(
@@ -12,7 +40,8 @@ class TextDetector:
         tile_height=1500,
         overlap=180,
         fast_detection=True,
-        cpu_threads=None
+        cpu_threads=None,
+        language="English"
     ):
         """
         tile_height : hauteur maximale d'une tuile envoyée à l'OCR (pixels).
@@ -23,12 +52,18 @@ class TextDetector:
         fast_detection : utilise le modèle de détection « mobile », plus
                       léger et nettement plus rapide sur CPU.
         cpu_threads : nombre de threads CPU (par défaut : jusqu'à 8).
+        language    : langue du texte à lire (« English », « Korean »...).
+                      Une instance de TextDetector lit UNE langue ; le
+                      pipeline en crée une par langue, à la demande.
         """
 
         if overlap >= tile_height:
             raise ValueError("overlap doit être inférieur à tile_height.")
 
-        print("Initialisation du détecteur OCR...")
+        self.language = language
+        self.lang_code = ocr_language_code(language)
+
+        print(f"Initialisation du détecteur OCR ({language})...")
 
         self.tile_height = tile_height
         self.overlap = overlap
@@ -38,7 +73,7 @@ class TextDetector:
         self.image_height = 0
 
         base_options = {
-            "lang": "en",
+            "lang": self.lang_code,
             "use_doc_orientation_classify": False,
             "use_doc_unwarping": False,
             "use_textline_orientation": False
@@ -67,7 +102,7 @@ class TextDetector:
 
             self.ocr = PaddleOCR(**base_options)
 
-        print("Détecteur OCR prêt.")
+        print(f"Détecteur OCR prêt ({language}).")
 
     # ------------------------------------------------------------------
     # OCR d'un tableau d'image (une tuile)

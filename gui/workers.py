@@ -1,3 +1,4 @@
+import json
 import shutil
 import threading
 from pathlib import Path
@@ -5,9 +6,19 @@ from queue import Queue
 
 from PySide6.QtCore import QThread, Signal
 
+from core.chapter_job import ChapterJob
 from core.pipeline import TranslationPipeline, TranslationCancelled
 from documents.exporter import export_document
 from documents.pdf_extractor import extract_document_pages
+
+
+# Dossier (caché) où est gardé l'état de reprise d'un chapitre
+RESUME_DIRNAME = ".webtoon_resume"
+
+RESUME_HINT = (
+    "La progression est conservée : relancez la même traduction "
+    "(mêmes images, mêmes langues) pour reprendre là où elle s'est arrêtée."
+)
 
 
 # Codes de langue utilisés dans les métadonnées du CBZ (ComicInfo.xml)
@@ -56,6 +67,9 @@ class TranslationWorker(QThread):
         self.cancel_event = threading.Event()
         self.completed_images = 0
         self.cancel_note = ""
+
+        # True pendant un travail dont l'état de reprise est conservé
+        self.resume_possible = False
 
     def update_font(self, font_path):
         self.tasks.put(("font", font_path, None, None, None))
@@ -168,6 +182,106 @@ class TranslationWorker(QThread):
 
         self.cancel_note = " ".join(parts)
 
+    # ------------------------------------------------------------------
+    # Outils communs aux modes chapitre / lots / documents
+    # ------------------------------------------------------------------
+    def _job_callback(self, source_language, page_count, on_progress, label=""):
+        """Adapte la progression de ChapterJob aux signaux de l'interface.
+
+        on_progress(pages_équivalentes, dernière_image) émet le signal
+        propre au mode. Le statut (OCR, traduction...) est émis ensuite
+        pour rester visible sur le bouton.
+        """
+
+        def callback(done, total_units, phase, current, count, last):
+
+            if phase == "load_ocr":
+                self.status_signal.emit(
+                    f"{label}Chargement de l'OCR ({source_language})..."
+                )
+                return
+
+            equivalent = 0
+
+            if total_units:
+                equivalent = min(
+                    page_count,
+                    int(done / total_units * page_count)
+                )
+
+            on_progress(equivalent, last)
+
+            if phase == "ocr":
+                self.status_signal.emit(f"{label}OCR : {current}/{count}")
+
+            elif phase == "translate" and current < count:
+
+                if count > 1:
+                    self.status_signal.emit(
+                        f"{label}Traduction : requête {current + 1}/{count}"
+                    )
+                else:
+                    self.status_signal.emit(
+                        f"{label}Traduction du chapitre..."
+                    )
+
+        return callback
+
+    def _extract_pages(self, source, pages_dir, prefix):
+        """Décompose un PDF / CBZ en images, ou réutilise une extraction
+        déjà complète (cas d'une reprise)."""
+
+        source = Path(source)
+        pages_dir = Path(pages_dir)
+
+        marker = pages_dir / ".extracted.json"
+
+        stat = source.stat()
+        signature = {"size": stat.st_size, "mtime": int(stat.st_mtime)}
+
+        if marker.exists():
+
+            try:
+                data = json.loads(marker.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                data = None
+
+            if data and data.get("signature") == signature:
+
+                pages = [pages_dir / name for name in data.get("pages", [])]
+
+                if pages and all(page.exists() for page in pages):
+
+                    self.status_signal.emit(
+                        f"{prefix}Pages déjà extraites, reprise..."
+                    )
+
+                    return pages
+
+        shutil.rmtree(pages_dir, ignore_errors=True)
+
+        self.status_signal.emit(f"{prefix}Extraction des pages...")
+
+        def on_extract(current, total):
+            self._check_cancel()
+            self.status_signal.emit(f"{prefix}Extraction : {current}/{total}")
+
+        pages = extract_document_pages(
+            source,
+            pages_dir,
+            progress_callback=on_extract
+        )
+
+        marker.write_text(
+            json.dumps({
+                "signature": signature,
+                "pages": [Path(page).name for page in pages]
+            }),
+            encoding="utf-8"
+        )
+
+        return [Path(page) for page in pages]
+
     def _process_document(
         self,
         source,
@@ -179,10 +293,13 @@ class TranslationWorker(QThread):
         document_index,
         document_count
     ):
-        """PDF/CBZ -> pages -> traduction -> images, CBZ ou PDF.
+        """PDF/CBZ -> pages -> traduction du chapitre -> images, CBZ ou PDF.
 
         Traite UN document et retourne un dictionnaire de résultats.
-        Ne touche pas à l'interface, sauf pour la progression.
+        Si le travail est interrompu (arrêt, erreur), les pages extraites
+        et l'état de reprise restent dans <sortie>/_work/<nom> : relancer
+        la même traduction reprend où elle s'est arrêtée. Ce dossier n'est
+        supprimé qu'une fois le document terminé.
         """
 
         source = Path(source)
@@ -195,79 +312,63 @@ class TranslationWorker(QThread):
         work_root = output_dir / "_work"
         work_dir = work_root / name
         pages_dir = work_dir / "pages"
+        state_dir = work_dir / "state"
 
         if output_format == "images":
             translated_dir = output_dir / name
         else:
             translated_dir = work_dir / "translated"
 
+        finished = False
+
         try:
 
-            # 1. Décomposition en images
-            self.status_signal.emit(f"{prefix}Extraction des pages...")
+            # 1. Décomposition en images (ou réutilisation)
+            pages = self._extract_pages(source, pages_dir, prefix)
 
-            def on_extract(current, total):
-                self._check_cancel()
-                self.status_signal.emit(
-                    f"{prefix}Extraction : {current}/{total}"
-                )
-
-            pages = extract_document_pages(
-                source,
-                pages_dir,
-                progress_callback=on_extract
-            )
-
-            # 2. Traduction page par page
             translated_dir.mkdir(parents=True, exist_ok=True)
 
             total = len(pages)
-            final_images = []
-            successful = 0
-            failed = []
-            last_result = ""
 
-            for index, page in enumerate(pages, start=1):
-
-                self._check_cancel()
-
-                try:
-
-                    result = self.pipeline.process_image(
-                        page,
-                        source_language=source_language,
-                        target_language=target_language,
-                        output_dir=translated_dir
-                    )
-
-                    final_images.append(Path(result))
-                    successful += 1
-                    if output_format == "images":
-                        self.completed_images += 1
-                    last_result = str(result)
-
-                except TranslationCancelled:
-                    raise
-
-                except Exception as error:
-
-                    # La page d'origine est conservée pour que le
-                    # document final reste complet
-                    kept_page = translated_dir / page.name
-                    shutil.copy2(page, kept_page)
-                    final_images.append(kept_page)
-
-                    failed.append(f"- {source.name} / {page.name} : {error}")
-
-                    print(f"ERREUR sur {page} : {error}", flush=True)
-
+            def on_progress(equivalent, last):
                 self.document_progress_signal.emit(
                     document_index,
                     document_count,
-                    index,
+                    equivalent,
                     total,
-                    last_result
+                    last
                 )
+
+            # 2. OCR, traduction du chapitre entier, rendu
+            self.resume_possible = True
+
+            job = ChapterJob(
+                self.pipeline,
+                pages,
+                translated_dir,
+                source_language,
+                target_language,
+                state_dir=state_dir,
+                progress_callback=self._job_callback(
+                    source_language,
+                    total,
+                    on_progress,
+                    prefix
+                )
+            )
+
+            result = job.run()
+
+            final_images = result["images"]
+            failed = [
+                f"- {source.name} / {line[2:]}"
+                for line in result["failed"]
+            ]
+            successful = total - len(failed)
+            last_result = result["last_result"]
+
+            if output_format == "images":
+                self.completed_images += successful
 
             # 3. Réassemblage
             if output_format == "images":
@@ -284,6 +385,9 @@ class TranslationWorker(QThread):
                     language=LANGUAGE_CODES.get(target_language)
                 )
 
+            finished = True
+            self.resume_possible = False
+
             return {
                 "exported": str(exported),
                 "last_result": last_result,
@@ -293,13 +397,16 @@ class TranslationWorker(QThread):
 
         finally:
 
-            # Suppression des fichiers de travail
-            shutil.rmtree(work_dir, ignore_errors=True)
+            # Les fichiers de travail ne sont supprimés qu'en cas de
+            # réussite : sinon ils servent à la reprise
+            if finished:
 
-            try:
-                work_root.rmdir()
-            except OSError:
-                pass
+                shutil.rmtree(work_dir, ignore_errors=True)
+
+                try:
+                    work_root.rmdir()
+                except OSError:
+                    pass
 
     def _run_documents(
         self,
@@ -364,7 +471,10 @@ class TranslationWorker(QThread):
             except Exception as error:
 
                 documents_failed += 1
-                details.append(f"- {source.name} : {error}")
+                details.append(
+                    f"- {source.name} : {error} "
+                    "(progression conservée, relancez pour reprendre)"
+                )
 
                 print(f"ERREUR sur le document {source} : {error}", flush=True)
 
@@ -430,6 +540,7 @@ class TranslationWorker(QThread):
                 self.cancel_event.clear()
                 self.completed_images = 0
                 self.cancel_note = ""
+                self.resume_possible = False
                 self.task_started_signal.emit()
 
             try:
@@ -463,69 +574,42 @@ class TranslationWorker(QThread):
                 elif task_type == "chapter":
 
                     total = len(data)
-                    last_result = ""
 
-                    successful = 0
-                    failed = []
+                    def on_chapter_progress(equivalent, last):
+                        self.progress_signal.emit(equivalent, total, last)
 
-                    for index, image_path in enumerate(data, start=1):
+                    self.resume_possible = True
 
-                        self._check_cancel()
-
-                        print(
-                            f"Traduction de l'image {index}/{total} : {image_path}",
-                            flush=True
-                        )
-
-                        try:
-
-                            result = self.pipeline.process_image(
-                                image_path,
-                                source_language=source_language,
-                                target_language=target_language,
-                                output_dir=output_dir
-                            )
-
-                            successful += 1
-                            self.completed_images += 1
-                            last_result = str(result)
-
-                        except TranslationCancelled:
-                            raise
-
-                        except Exception as error:
-
-                            failed.append({
-                                "image": str(image_path),
-                                "error": str(error)
-                            })
-
-                            print(
-                                f"ERREUR sur {image_path} : {error}",
-                                flush=True
-                            )
-
-                        self.progress_signal.emit(
-                            index,
+                    job = ChapterJob(
+                        self.pipeline,
+                        data,
+                        output_dir,
+                        source_language,
+                        target_language,
+                        state_dir=Path(output_dir) / RESUME_DIRNAME,
+                        progress_callback=self._job_callback(
+                            source_language,
                             total,
-                            last_result
+                            on_chapter_progress
                         )
-
-                    failed_details = "\n".join(
-                        f"- {item['image']} : {item['error']}"
-                        for item in failed
                     )
 
-                    if not failed_details:
-                        failed_details = "Aucune erreur."
+                    result = job.run()
+
+                    self.resume_possible = False
+
+                    failed = result["failed"]
+                    successful = total - len(failed)
+
+                    self.completed_images += successful
 
                     self.chapter_report_signal.emit(
                         successful,
                         len(failed),
-                        failed_details
+                        "\n".join(failed) if failed else "Aucune erreur."
                     )
 
-                    self.chapter_finished_signal.emit(last_result)
+                    self.chapter_finished_signal.emit(result["last_result"])
 
                 elif task_type == "documents":
 
@@ -555,54 +639,91 @@ class TranslationWorker(QThread):
 
                         chapter_output_dir = Path(output_dir) / chapter_name
                         chapter_output_dir.mkdir(parents=True, exist_ok=True)
+
                         print(
                             f"\nTraitement du chapitre {chapter_index}/{total_chapters}",
                             flush=True
                         )
 
-                        chapter_successful = 0
-                        chapter_failed = []
+                        chapter_total = len(chapter_images)
+                        already_processed = processed_images
 
-                        for image_path in chapter_images:
-
-                            self._check_cancel()
-
-                            try:
-
-                                self.pipeline.process_image(
-                                    image_path,
-                                    source_language=source_language,
-                                    target_language=target_language,
-                                    output_dir=chapter_output_dir
-                                )
-
-                                chapter_successful += 1
-                                total_successful_images += 1
-                                self.completed_images += 1
-
-                            except TranslationCancelled:
-                                raise
-
-                            except Exception as error:
-
-                                chapter_failed.append(
-                                    f"{image_path} : {error}"
-                                )
-                                total_failed_images += 1
-
-                                print(
-                                    f"ERREUR : {image_path} : {error}",
-                                    flush=True
-                                )
-
-                            processed_images += 1
-
+                        def on_batch_progress(
+                            equivalent,
+                            last,
+                            offset=already_processed,
+                            chapter_number=chapter_index
+                        ):
                             self.batch_progress_signal.emit(
-                                processed_images,
+                                offset + equivalent,
                                 total_images,
-                                chapter_index,
+                                chapter_number,
                                 total_chapters
                             )
+
+                        label = f"Chapitre {chapter_index}/{total_chapters} — "
+
+                        try:
+
+                            self.resume_possible = True
+
+                            job = ChapterJob(
+                                self.pipeline,
+                                chapter_images,
+                                chapter_output_dir,
+                                source_language,
+                                target_language,
+                                state_dir=chapter_output_dir / RESUME_DIRNAME,
+                                progress_callback=self._job_callback(
+                                    source_language,
+                                    chapter_total,
+                                    on_batch_progress,
+                                    label
+                                )
+                            )
+
+                            result = job.run()
+
+                            self.resume_possible = False
+
+                        except TranslationCancelled:
+                            raise
+
+                        except Exception as error:
+
+                            # Un chapitre en erreur n'arrête pas les suivants
+                            total_failed_images += chapter_total
+                            failed_chapters.append(
+                                f"Chapitre {chapter_index} : {error} "
+                                "(progression conservée, relancez pour "
+                                "reprendre)"
+                            )
+
+                            print(
+                                f"ERREUR sur le chapitre {chapter_index} : "
+                                f"{error}",
+                                flush=True
+                            )
+
+                            processed_images += chapter_total
+
+                            continue
+
+                        chapter_failed = result["failed"]
+                        chapter_successful = chapter_total - len(chapter_failed)
+
+                        total_successful_images += chapter_successful
+                        total_failed_images += len(chapter_failed)
+                        self.completed_images += chapter_successful
+
+                        processed_images += chapter_total
+
+                        self.batch_progress_signal.emit(
+                            processed_images,
+                            total_images,
+                            chapter_index,
+                            total_chapters
+                        )
 
                         if chapter_failed:
                             failed_chapters.append(
@@ -614,18 +735,21 @@ class TranslationWorker(QThread):
                             successful_chapters += 1
 
                     details = "\n".join(failed_chapters)
+
                     if not details:
                         details = "Aucune erreur."
+
                     print(
                         f"\nLots terminés : {successful_chapters} chapitres réussis, "
                         f"{len(failed_chapters)} chapitres avec erreurs.",
                         flush=True
                     )
+
                     self.batch_finished_signal.emit(
-                    successful_chapters,
-                    len(failed_chapters),
-                    total_successful_images,
-                    total_failed_images,
+                        successful_chapters,
+                        len(failed_chapters),
+                        total_successful_images,
+                        total_failed_images,
                         details
                     )
 
@@ -643,10 +767,23 @@ class TranslationWorker(QThread):
                 if self.cancel_note:
                     message += f"\n\n{self.cancel_note}"
 
+                if self.resume_possible:
+                    message += f"\n\n{RESUME_HINT}"
+
+                self.resume_possible = False
+
                 self.cancelled_signal.emit(message)
 
             except Exception as error:
-                self.error_signal.emit(str(error))
+
+                message = str(error)
+
+                if self.resume_possible:
+                    message += f"\n\n{RESUME_HINT}"
+
+                self.resume_possible = False
+
+                self.error_signal.emit(message)
 
             finally:
                 if is_job:

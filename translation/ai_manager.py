@@ -27,6 +27,8 @@ from pathlib import Path
 
 from dotenv import load_dotenv
 
+from core.errors import TranslationCancelled
+
 
 # Racine du projet : translation/ai_manager.py -> dossier parent du dossier parent
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
@@ -352,7 +354,20 @@ class AIManager:
     # Génération
     # ------------------------------------------------------------------
 
-    def generate(self, prompt, temperature=0.2, json_mode=False):
+    def generate(
+        self,
+        prompt,
+        temperature=0.2,
+        json_mode=False,
+        cancel_check=None
+    ):
+        """Envoie le prompt au premier fournisseur disponible.
+
+        cancel_check : fonction sans argument qui renvoie True quand
+        l'utilisateur demande l'arrêt. Si elle est fournie, la requête
+        est interrompue en moins d'une demi-seconde (lève
+        TranslationCancelled).
+        """
 
         self._reload_if_changed()
 
@@ -378,10 +393,15 @@ class AIManager:
 
         for index, provider in enumerate(queue):
 
+            if cancel_check and cancel_check():
+                raise TranslationCancelled(
+                    "Traduction arrêtée par l'utilisateur."
+                )
+
             print(f"Requête envoyée à {provider['name']}...", flush=True)
 
             result, error_message = self._try_provider(
-                provider, prompt, temperature, json_mode
+                provider, prompt, temperature, json_mode, cancel_check
             )
 
             if result is not None:
@@ -406,7 +426,14 @@ class AIManager:
             + "\n".join(f"- {message}" for message in errors)
         )
 
-    def _try_provider(self, provider, prompt, temperature, json_mode):
+    def _try_provider(
+        self,
+        provider,
+        prompt,
+        temperature,
+        json_mode,
+        cancel_check=None
+    ):
         """Essaie un fournisseur (3 tentatives max).
 
         Retourne (texte, None) en cas de succès, (None, message) sinon.
@@ -417,7 +444,15 @@ class AIManager:
         for attempt in range(3):
 
             try:
-                result = self._call(provider, prompt, temperature, json_mode)
+                result = self._run_cancellable(
+                    lambda: self._call(
+                        provider, prompt, temperature, json_mode
+                    ),
+                    cancel_check
+                )
+
+            except TranslationCancelled:
+                raise
 
             except Exception as error:
 
@@ -450,7 +485,7 @@ class AIManager:
                         flush=True
                     )
 
-                    time.sleep(delay)
+                    self._sleep(delay, cancel_check)
                     continue
 
                 self._pause(provider, kind)
@@ -473,6 +508,68 @@ class AIManager:
         self._pause(provider, "unknown")
 
         return None, f"{name} : échec après plusieurs tentatives"
+
+    # ------------------------------------------------------------------
+    # Annulation : attente et requête interruptibles
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _sleep(seconds, cancel_check=None):
+        """Attend `seconds` secondes, par tranches de 0,2 s, en surveillant
+        l'arrêt demandé par l'utilisateur."""
+
+        end = time.time() + seconds
+
+        while True:
+
+            if cancel_check and cancel_check():
+                raise TranslationCancelled(
+                    "Traduction arrêtée par l'utilisateur."
+                )
+
+            remaining = end - time.time()
+
+            if remaining <= 0:
+                return
+
+            time.sleep(min(0.2, remaining))
+
+    @staticmethod
+    def _run_cancellable(function, cancel_check=None):
+        """Exécute `function` (un appel réseau bloquant) dans un thread et
+        rend la main dès que l'arrêt est demandé.
+
+        La requête déjà partie ne peut pas être « rappelée » : elle se
+        termine toute seule en arrière-plan et son résultat est ignoré.
+        """
+
+        if cancel_check is None:
+            return function()
+
+        box = {}
+
+        def target():
+            try:
+                box["value"] = function()
+            except BaseException as error:
+                box["error"] = error
+
+        thread = threading.Thread(target=target, daemon=True)
+        thread.start()
+
+        while thread.is_alive():
+
+            thread.join(0.2)
+
+            if thread.is_alive() and cancel_check():
+                raise TranslationCancelled(
+                    "Traduction arrêtée par l'utilisateur."
+                )
+
+        if "error" in box:
+            raise box["error"]
+
+        return box["value"]
 
     def _call(self, provider, prompt, temperature, json_mode):
         """Un seul appel réseau, selon le type de fournisseur."""

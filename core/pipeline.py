@@ -1,21 +1,27 @@
+from collections import Counter, OrderedDict
 from pathlib import Path
 
 import cv2
 from PIL import Image
 
-from ocr.detector import TextDetector
-from translation.translator import GeminiTranslator
+from core.errors import TranslationCancelled  # noqa: F401  (ré-exportée)
 from core.text_processor import TextProcessor
-
 from cleaning.mask_generator import MaskGenerator
+from ocr.detector import TextDetector
+from translation.chapter_translator import ChapterTranslator
 from typesetting.text_renderer import TextRenderer
 
 
-class TranslationCancelled(Exception):
-    """Levée quand l'utilisateur arrête la traduction."""
-
-
 class TranslationPipeline:
+    """Étapes d'une page, utilisées par core/chapter_job.py :
+
+        analyze_page()       OCR + analyse locale (une langue source)
+        build_groups()       regroupement local des fragments, sans IA,
+                             onomatopées écartées
+        (traduction)         faite pour TOUT le chapitre par ChapterTranslator
+        build_render_items() applique les traductions aux fragments
+        render_page()        efface le texte d'origine et pose la traduction
+    """
 
     def __init__(
         self,
@@ -34,8 +40,10 @@ class TranslationPipeline:
         # (branchée par le worker)
         self.cancel_check = None
 
-        self.detector = TextDetector()
-        self.translator = GeminiTranslator()
+        # Un détecteur OCR par langue source, créé à la première demande
+        self._detectors = {}
+
+        self.translator = ChapterTranslator(cancel_check=self._cancelled)
         self.text_processor = TextProcessor()
 
         self.mask_generator = MaskGenerator()
@@ -47,60 +55,211 @@ class TranslationPipeline:
 
         print("Pipeline prêt.")
 
-
-
+    # ------------------------------------------------------------------
+    # Annulation / journal
+    # ------------------------------------------------------------------
     def _log(self, message):
 
         if self.verbose:
             print(message, flush=True)
 
+    def _cancelled(self):
 
+        return bool(self.cancel_check and self.cancel_check())
 
     def _check_cancel(self):
 
-        if self.cancel_check and self.cancel_check():
+        if self._cancelled():
             raise TranslationCancelled(
                 "Traduction arrêtée par l'utilisateur."
             )
 
+    # ------------------------------------------------------------------
+    # OCR : une instance par langue, mise en cache
+    # ------------------------------------------------------------------
+    def get_detector(self, language):
 
+        if language not in self._detectors:
+            self._detectors[language] = TextDetector(language=language)
 
-    def process_image(
-        self,
-        image_path,
-        context=None,
-        source_language="English",
-        target_language="German",
-        output_dir="results"
-    ):
+        return self._detectors[language]
+
+    def has_detector(self, language):
+
+        return language in self._detectors
+
+    # ------------------------------------------------------------------
+    # 1. Analyse d'une page (OCR + traitement local)
+    # ------------------------------------------------------------------
+    def analyze_page(self, image_path, source_language="English"):
+        """Retourne {"width", "height", "items"} (items = textes traités).
+
+        Le résultat est sérialisable en JSON (utilisé pour la reprise).
+        """
 
         image_path = Path(image_path)
 
-        output_dir = Path(output_dir)
-        output_dir.mkdir(parents=True, exist_ok=True)
-
         if not image_path.exists():
-            raise FileNotFoundError(
-                f"Image introuvable : {image_path}"
-            )
+            raise FileNotFoundError(f"Image introuvable : {image_path}")
 
-        print(f"Analyse de l'image : {image_path.name}", flush=True)
+        detector = self.get_detector(source_language)
 
-        self._check_cancel()
+        detected_items = detector.extract_text(image_path)
 
-        # 1. Extraction des textes (OCR)
-        detected_items = self.detector.extract_text(image_path)
+        width = detector.image_width
+        height = detector.image_height
 
         self._log(f"OCR terminé : {len(detected_items)} texte(s).")
 
-        self._check_cancel()
+        items = self.text_processor.process(
+            detected_items,
+            image_width=width,
+            image_height=height
+        ) if detected_items else []
 
-        # Si aucun texte n'est détecté, conserver l'image originale
-        if not detected_items:
+        return {"width": width, "height": height, "items": items}
 
-            final_image_path = (
-                output_dir / f"{image_path.stem}_translated.png"
+    # ------------------------------------------------------------------
+    # 2. Regroupement LOCAL (sans IA)
+    # ------------------------------------------------------------------
+    def build_groups(self, items, image_width, image_height):
+        """Un groupe = les fragments voisins d'une même bulle / zone de
+        texte (distance, voir TextProcessor.group_nearby_texts).
+
+        Les fragments classés « sound_effect » sont écartés : ils ne sont
+        ni traduits, ni effacés. Ils restent donc intacts dans l'image,
+        même s'ils se trouvent à côté d'une bulle.
+        """
+
+        spatial = OrderedDict()
+
+        ordered = sorted(
+            items,
+            key=lambda item: item.get("reading_order", item.get("id", 0))
+        )
+
+        for item in ordered:
+
+            key = item.get("group_id")
+
+            if key is None:
+                key = f"single_{item['id']}"
+
+            spatial.setdefault(key, []).append(item)
+
+        groups = []
+
+        for fragments in spatial.values():
+
+            kept = [
+                fragment for fragment in fragments
+                if fragment.get("category") != "sound_effect"
+            ]
+
+            if not kept:
+                continue
+
+            text = " ".join(
+                fragment.get("original_text", "").strip()
+                for fragment in kept
+                if fragment.get("original_text", "").strip()
             )
+
+            if not text:
+                continue
+
+            xs_min, ys_min, xs_max, ys_max = [], [], [], []
+
+            for fragment in kept:
+
+                box = fragment["box"]
+
+                xs_min.append(min(point[0] for point in box))
+                ys_min.append(min(point[1] for point in box))
+                xs_max.append(max(point[0] for point in box))
+                ys_max.append(max(point[1] for point in box))
+
+            bounds = {
+                "x_min": min(xs_min),
+                "y_min": min(ys_min),
+                "x_max": max(xs_max),
+                "y_max": max(ys_max)
+            }
+
+            center_x = (bounds["x_min"] + bounds["x_max"]) / 2
+            center_y = (bounds["y_min"] + bounds["y_max"]) / 2
+
+            category = Counter(
+                fragment.get("category", "other") for fragment in kept
+            ).most_common(1)[0][0]
+
+            groups.append({
+                "gid": len(groups) + 1,
+                "item_ids": [fragment["id"] for fragment in kept],
+                "text": text,
+                "category": category,
+                "x": round(center_x * 100 / image_width) if image_width else 0,
+                "y": round(center_y * 100 / image_height) if image_height else 0,
+                "bounds": bounds
+            })
+
+        return groups
+
+    # ------------------------------------------------------------------
+    # 3. Application des traductions aux fragments
+    # ------------------------------------------------------------------
+    def build_render_items(self, items, groups, translations):
+        """translations : {gid: texte traduit}.
+
+        Seuls les groupes traduits sont renvoyés : le reste (onomatopées,
+        lignes que l'IA a oubliées) n'est ni masqué ni redessiné.
+        """
+
+        items_by_id = {item["id"]: item for item in items}
+
+        render_items = []
+
+        for group in groups:
+
+            text = translations.get(group["gid"])
+
+            if not text:
+                continue
+
+            fragments = sorted(
+                (items_by_id[item_id] for item_id in group["item_ids"]),
+                key=lambda item: item.get(
+                    "reading_order",
+                    item.get("id", 0)
+                )
+            )
+
+            for position, fragment in enumerate(fragments):
+
+                entry = dict(fragment)
+
+                entry["linguistic_group_id"] = group["gid"]
+                entry["group_translated_text"] = text
+                entry["translated_text"] = text if position == 0 else ""
+                entry["linguistic_bounds"] = dict(group["bounds"])
+                entry["status"] = "translated"
+
+                render_items.append(entry)
+
+        return render_items
+
+    # ------------------------------------------------------------------
+    # 4. Effacement + insertion du texte
+    # ------------------------------------------------------------------
+    def render_page(self, image_path, render_items, output_path):
+        """Écrit l'image finale dans output_path (extension .png)."""
+
+        image_path = Path(image_path)
+        output_path = Path(output_path)
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+
+        # Rien à remplacer : l'image est conservée telle quelle
+        if not render_items:
 
             image = cv2.imread(str(image_path))
 
@@ -109,96 +268,16 @@ class TranslationPipeline:
                     f"Impossible de charger l'image : {image_path}"
                 )
 
-            success = cv2.imwrite(str(final_image_path), image)
-
-            if not success:
+            if not cv2.imwrite(str(output_path), image):
                 raise RuntimeError(
-                    f"Impossible d'enregistrer l'image : {final_image_path}"
+                    f"Impossible d'enregistrer l'image : {output_path}"
                 )
 
-            print(
-                f"Aucun texte détecté. Image copiée : {final_image_path}",
-                flush=True
-            )
+            return output_path
 
-            return final_image_path
-
-        # 2. Préparation des textes (catégories, géométrie, groupes)
-        translated_items = self.text_processor.process(
-            detected_items,
-            image_width=self.detector.image_width,
-            image_height=self.detector.image_height
-        )
-
-        # 3. Regroupement + traduction de toute la page en UNE requête IA
-        translated_items = self.translator.translate_page(
-            translated_items,
-            context=context,
-            source_language=source_language,
-            target_language=target_language,
-            image_size=(
-                self.detector.image_width,
-                self.detector.image_height
-            )
-        )
-
-        self._check_cancel()
-
-        # 4. Limites de chaque groupe linguistique (zone où sera
-        # replacé le texte traduit)
-        linguistic_bounds = {}
-
-        for item in translated_items:
-
-            group_id = item.get("linguistic_group_id")
-            box = item.get("box")
-
-            if group_id is None or not box:
-                continue
-
-            x_min = min(point[0] for point in box)
-            y_min = min(point[1] for point in box)
-            x_max = max(point[0] for point in box)
-            y_max = max(point[1] for point in box)
-
-            if group_id not in linguistic_bounds:
-
-                linguistic_bounds[group_id] = {
-                    "x_min": x_min,
-                    "y_min": y_min,
-                    "x_max": x_max,
-                    "y_max": y_max
-                }
-
-            else:
-
-                bounds = linguistic_bounds[group_id]
-
-                bounds["x_min"] = min(bounds["x_min"], x_min)
-                bounds["y_min"] = min(bounds["y_min"], y_min)
-                bounds["x_max"] = max(bounds["x_max"], x_max)
-                bounds["y_max"] = max(bounds["y_max"], y_max)
-
-        for item in translated_items:
-
-            group_id = item.get("linguistic_group_id")
-
-            if group_id in linguistic_bounds:
-                item["linguistic_bounds"] = linguistic_bounds[group_id]
-
-        results = translated_items
-
-        print(
-            f"{len(results)} texte(s) traduit(s) en "
-            f"{len(linguistic_bounds)} groupe(s).",
-            flush=True
-        )
-
-        # 5. Masque + suppression du texte original, entièrement en
-        # mémoire (plus de fichiers temporaires à écrire puis relire)
         original_bgr, mask = self.mask_generator.generate_mask(
             image_path,
-            results
+            render_items
         )
 
         if mask.any():
@@ -213,7 +292,6 @@ class TranslationPipeline:
 
         self._check_cancel()
 
-        # 6. Insertion des textes traduits
         cleaned_image = Image.fromarray(
             cv2.cvtColor(cleaned_bgr, cv2.COLOR_BGR2RGB)
         )
@@ -222,15 +300,44 @@ class TranslationPipeline:
             cv2.cvtColor(original_bgr, cv2.COLOR_BGR2RGB)
         )
 
-        final_image_path = output_dir / f"{image_path.stem}.png"
-
         self.text_renderer.render(
             cleaned_image,
-            results,
-            final_image_path,
+            render_items,
+            output_path,
             original_image_path=original_image
         )
 
-        print(f"Image finale : {final_image_path}", flush=True)
+        return output_path
 
-        return final_image_path
+    # ------------------------------------------------------------------
+    # Image seule : même chaîne que pour un chapitre (1 page, 1 requête)
+    # ------------------------------------------------------------------
+    def process_image(
+        self,
+        image_path,
+        context=None,
+        source_language="English",
+        target_language="German",
+        output_dir="results"
+    ):
+
+        from core.chapter_job import ChapterJob
+
+        job = ChapterJob(
+            self,
+            [image_path],
+            output_dir,
+            source_language,
+            target_language,
+            state_dir=None,
+            context=context
+        )
+
+        result = job.run()
+
+        if result["failed"]:
+            raise RuntimeError(result["failed"][0])
+
+        print(f"Image finale : {result['images'][0]}", flush=True)
+
+        return result["images"][0]
