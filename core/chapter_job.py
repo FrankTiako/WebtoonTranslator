@@ -184,6 +184,23 @@ class ChapterJob:
         if self.state_dir:
             shutil.rmtree(self.state_dir, ignore_errors=True)
 
+    def _remove_original_copy(self, source, final_path):
+        """Supprime la copie de l'original laissée par une tentative
+        précédente en échec (ex. 001.jpg à côté de 001.png), sans jamais
+        toucher à l'image source elle-même."""
+
+        copy = self.output_dir / source.name
+
+        try:
+            if (
+                copy.exists()
+                and copy.resolve() != final_path.resolve()
+                and copy.resolve() != source.resolve()
+            ):
+                copy.unlink()
+        except OSError:
+            pass
+
     def _ocr_file(self, name):
 
         return self.state_dir / "ocr" / f"{name}.json"
@@ -193,7 +210,12 @@ class ChapterJob:
     # ------------------------------------------------------------------
     def run(self):
         """Retourne {"images": [chemins dans l'ordre], "failed": [str],
-        "last_result": str, "skipped_groups": int}."""
+        "failed_pages": [chemins des images sources en échec],
+        "last_result": str, "skipped_groups": int}.
+
+        "failed_pages" permet de relancer uniquement ces pages (il suffit
+        de créer un nouveau ChapterJob avec cette liste, même dossier de
+        sortie)."""
 
         pipeline = self.pipeline
 
@@ -210,6 +232,7 @@ class ChapterJob:
         done_units = 0
 
         failed = []
+        failed_pages = {}
         pages = []
 
         # ------------------------------------------------------------
@@ -277,6 +300,7 @@ class ChapterJob:
 
                 page["error"] = str(error)
                 failed.append(f"- {path.name} : {error}")
+                failed_pages[path.name] = path
 
                 print(f"ERREUR OCR sur {path} : {error}", flush=True)
 
@@ -382,6 +406,8 @@ class ChapterJob:
                         if temporary.exists():
                             temporary.unlink()
 
+                    self._remove_original_copy(path, final_path)
+
                     self.rendered[path.name] = final_path.name
                     self._save_state()
 
@@ -406,6 +432,8 @@ class ChapterJob:
 
                 if not any(line.startswith(f"- {path.name} :") for line in failed):
                     failed.append(f"- {path.name} : {error}")
+
+                failed_pages[path.name] = path
 
                 print(f"ERREUR sur {path} : {error}", flush=True)
 
@@ -432,6 +460,7 @@ class ChapterJob:
         return {
             "images": images,
             "failed": failed,
+            "failed_pages": list(failed_pages.values()),
             "last_result": last_result,
             "skipped_groups": skipped_groups
         }

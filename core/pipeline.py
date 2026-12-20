@@ -8,7 +8,9 @@ from core.errors import TranslationCancelled  # noqa: F401  (ré-exportée)
 from core.text_processor import TextProcessor
 from cleaning.mask_generator import MaskGenerator
 from ocr.detector import TextDetector
+from translation.ai_manager import PROJECT_ROOT
 from translation.chapter_translator import ChapterTranslator
+from translation.translation_cache import TranslationCache
 from typesetting.text_renderer import TextRenderer
 
 
@@ -43,7 +45,15 @@ class TranslationPipeline:
         # Un détecteur OCR par langue source, créé à la première demande
         self._detectors = {}
 
-        self.translator = ChapterTranslator(cancel_check=self._cancelled)
+        # Traductions déjà obtenues (retrouvées localement lors des relances)
+        self.translation_cache = TranslationCache(
+            PROJECT_ROOT / "translation_cache.json"
+        )
+
+        self.translator = ChapterTranslator(
+            cancel_check=self._cancelled,
+            cache=self.translation_cache
+        )
         self.text_processor = TextProcessor()
 
         self.mask_generator = MaskGenerator()

@@ -30,6 +30,7 @@ from gui.styles import (
     swatch_stylesheet,
     theme_names
 )
+from documents.quality import DEFAULT_QUALITY, QUALITY_PRESETS
 from gui.workers import TranslationWorker
 from gui.providers_panel import ProvidersPanel
 
@@ -79,6 +80,21 @@ class MainWindow(QMainWindow):
         )
         self.output_format = self.settings.value("output_format", "images")
 
+        # Performance : préréglage vitesse / netteté et cache de traduction
+        self.quality = self.settings.value("quality", DEFAULT_QUALITY)
+
+        if self.quality not in QUALITY_PRESETS:
+            self.quality = DEFAULT_QUALITY
+
+        self.cache_enabled = str(
+            self.settings.value("translation_cache", True)
+        ).lower() in ("true", "1")
+
+        # Pages en échec relançables, et langues utilisées lors du dernier
+        # travail (la relance doit traduire dans les mêmes langues)
+        self.failure_count = 0
+        self.last_languages = None
+
         # Apparence
         self.theme_name = self.settings.value("theme", DEFAULT_THEME)
         self.sidebar_collapsed = str(
@@ -99,7 +115,9 @@ class MainWindow(QMainWindow):
         self.worker = TranslationWorker(
             font_path=self.font_path,
             font_size=self.font_size,
-            font_size_mode=self.font_size_mode
+            font_size_mode=self.font_size_mode,
+            quality=self.quality,
+            cache_enabled=self.cache_enabled
         )
 
         self.worker.finished_signal.connect(
@@ -125,6 +143,10 @@ class MainWindow(QMainWindow):
         self.worker.cancelled_signal.connect(self.on_cancelled)
         self.worker.task_started_signal.connect(self.on_task_started)
         self.worker.task_ended_signal.connect(self.on_task_ended)
+        self.worker.failures_signal.connect(self.on_failures_changed)
+        self.worker.retry_progress_signal.connect(self.on_retry_progress)
+        self.worker.retry_finished_signal.connect(self.on_retry_finished)
+        self.worker.cache_info_signal.connect(self.on_cache_info)
 
         # Création de l'interface
         self.create_interface()
@@ -599,6 +621,17 @@ class MainWindow(QMainWindow):
         self.stop_button.clicked.connect(self.stop_translation)
         self.stop_button.setVisible(False)
 
+        # Visible seulement quand le dernier travail a laissé des pages en
+        # échec : elles seules sont retraitées (pas de nouvel OCR du reste)
+        self.retry_button = QPushButton("Relancer les pages en échec")
+        self.retry_button.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.retry_button.setToolTip(
+            "Retraite uniquement les pages qui ont échoué, sans refaire "
+            "les pages déjà traduites."
+        )
+        self.retry_button.clicked.connect(self.start_retry)
+        self.retry_button.setVisible(False)
+
         self.progress_bar = QProgressBar()
         self.progress_bar.setRange(0, 100)
         self.progress_bar.setValue(0)
@@ -606,6 +639,7 @@ class MainWindow(QMainWindow):
         self.progress_bar.setVisible(False)
 
         layout.addWidget(self.translate_button)
+        layout.addWidget(self.retry_button)
         layout.addWidget(self.stop_button)
         layout.addWidget(self.progress_bar)
 
@@ -869,6 +903,63 @@ class MainWindow(QMainWindow):
 
         layout.addWidget(font_card)
 
+        # --- Performance ---
+        perf_card, perf_body = self.make_card("Performance")
+
+        quality_title = QLabel("QUALITÉ DES PAGES")
+        quality_title.setObjectName("FieldLabel")
+
+        self.quality_combo = QComboBox()
+
+        for key, preset in QUALITY_PRESETS.items():
+            self.quality_combo.addItem(
+                f"{preset['label']}  ({preset['pdf_width']} px)", key
+            )
+
+        self.quality_combo.setCurrentIndex(
+            max(0, self.quality_combo.findData(self.quality))
+        )
+        self.quality_combo.currentIndexChanged.connect(self.change_quality)
+
+        quality_hint = QLabel(
+            "Largeur des pages extraites d'un PDF : plus elle est grande, "
+            "plus le texte est net, mais plus l'OCR et l'export sont lents. "
+            "Les pages d'un CBZ ou d'un dossier gardent leur taille d'origine."
+        )
+        quality_hint.setObjectName("Muted")
+        quality_hint.setWordWrap(True)
+
+        cache_title = QLabel("CACHE DE TRADUCTION")
+        cache_title.setObjectName("FieldLabel")
+
+        self.cache_combo = QComboBox()
+        self.cache_combo.addItem("Activé : réutiliser les textes déjà traduits", True)
+        self.cache_combo.addItem("Désactivé : tout redemander à l'IA", False)
+        self.cache_combo.setCurrentIndex(0 if self.cache_enabled else 1)
+        self.cache_combo.currentIndexChanged.connect(self.change_cache_enabled)
+
+        self.cache_info_label = QLabel(
+            "Un texte déjà traduit (mêmes langues, même fournisseur) n'est "
+            "pas redemandé à l'IA lors d'une relance."
+        )
+        self.cache_info_label.setObjectName("Muted")
+        self.cache_info_label.setWordWrap(True)
+
+        self.cache_clear_button = QPushButton("Vider le cache de traduction")
+        self.cache_clear_button.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.cache_clear_button.clicked.connect(self.clear_translation_cache)
+
+        perf_body.addWidget(quality_title)
+        perf_body.addWidget(self.quality_combo)
+        perf_body.addWidget(quality_hint)
+        perf_body.addSpacing(6)
+        perf_body.addWidget(cache_title)
+        perf_body.addWidget(self.cache_combo)
+        perf_body.addWidget(self.cache_info_label)
+        perf_body.addWidget(self.cache_clear_button)
+
+        layout.addWidget(perf_card)
+
         # --- Fournisseurs IA ---
         providers_card, providers_body = self.make_card("Fournisseurs IA")
 
@@ -937,6 +1028,112 @@ class MainWindow(QMainWindow):
             self.set_preview_mode("compare")
         else:
             self.refresh_previews()
+
+
+
+    def change_quality(self, index):
+
+        self.quality = self.quality_combo.itemData(index)
+        self.settings.setValue("quality", self.quality)
+        self.worker.update_quality(self.quality)
+
+
+
+    def change_cache_enabled(self, index):
+
+        self.cache_enabled = bool(self.cache_combo.itemData(index))
+        self.settings.setValue("translation_cache", self.cache_enabled)
+        self.worker.set_cache_enabled(self.cache_enabled)
+
+
+
+    def clear_translation_cache(self):
+
+        answer = QMessageBox.question(
+            self,
+            "Vider le cache",
+            "Supprimer toutes les traductions gardées en cache ?\n\n"
+            "Les prochains textes seront de nouveau demandés à l'IA."
+        )
+
+        if answer == QMessageBox.StandardButton.Yes:
+            self.worker.clear_cache()
+
+
+
+    def on_cache_info(self, count):
+
+        self.cache_info_label.setText(
+            f"{count} traduction(s) en cache. Un texte déjà traduit (mêmes "
+            "langues, même fournisseur) n'est pas redemandé à l'IA lors "
+            "d'une relance."
+        )
+
+
+
+    def on_failures_changed(self, count):
+
+        self.failure_count = count
+
+        self.retry_button.setVisible(count > 0)
+
+        if count > 0:
+            self.retry_button.setText(
+                f"Relancer les {count} page(s) en échec"
+            )
+
+
+
+    def start_retry(self):
+
+        if not self.last_languages or self.failure_count == 0:
+            return
+
+        source_language, target_language = self.last_languages
+
+        self.translate_button.setEnabled(False)
+        self.retry_button.setEnabled(False)
+        self.translate_button.setText("Relance des pages en échec...")
+
+        self.progress_bar.setMaximum(self.failure_count)
+        self.progress_bar.setValue(0)
+        self.progress_bar.setVisible(True)
+
+        self.worker.submit_retry(source_language, target_language)
+
+
+
+    def on_retry_progress(self, current, total, image_path):
+
+        self.progress_bar.setMaximum(total)
+        self.progress_bar.setValue(current)
+
+        self.translate_button.setText(f"Relance : {current}/{total}")
+
+        if image_path:
+            self.on_translation_finished_preview(image_path)
+
+
+
+    def on_retry_finished(self, fixed, still_failed, details, last_image):
+
+        self.translate_button.setEnabled(True)
+        self.translate_button.setText("Lancer la traduction")
+        self.progress_bar.setVisible(False)
+
+        message = (
+            "Relance terminée !\n\n"
+            f"Pages corrigées : {fixed}\n"
+            f"Pages toujours en échec : {still_failed}"
+        )
+
+        if still_failed > 0:
+            message += f"\n\nDétails des erreurs :\n{details}"
+
+        QMessageBox.information(self, "Bilan de la relance", message)
+
+        if last_image and Path(last_image).exists():
+            self.on_translation_finished_preview(last_image)
 
 
 
@@ -1116,6 +1313,8 @@ class MainWindow(QMainWindow):
                 "Veuillez choisir un dossier de destination."
             )
             return
+
+        self.last_languages = (source_language, target_language)
 
         # Mode documents (un ou plusieurs PDF / CBZ)
         if self.selected_document_paths:
@@ -1308,6 +1507,12 @@ class MainWindow(QMainWindow):
         if failed > 0:
             message += f"\n\nDétails des erreurs :\n{details}"
 
+            if self.failure_count > 0:
+                message += (
+                    "\n\nUtilisez « Relancer les pages en échec » pour "
+                    "retraiter uniquement ces images."
+                )
+
         QMessageBox.information(
             self,
             "Bilan de la traduction",
@@ -1341,6 +1546,12 @@ class MainWindow(QMainWindow):
 
         if failed_images > 0:
             message += f"\n\nDétails des erreurs :\n{details}"
+
+            if self.failure_count > 0:
+                message += (
+                    "\n\nUtilisez « Relancer les pages en échec » pour "
+                    "retraiter uniquement ces images."
+                )
 
         QMessageBox.information(
             self,
@@ -1505,6 +1716,14 @@ class MainWindow(QMainWindow):
         if documents_failed > 0 or pages_failed > 0:
             message += f"\n\nDétails des erreurs :\n{details}"
 
+        if pages_failed > 0 and self.failure_count > 0:
+            message += (
+                "\n\nUtilisez « Relancer les pages en échec » pour "
+                "retraiter uniquement ces pages : le fichier final sera "
+                "recréé. (Les fichiers de travail sont gardés dans le "
+                "dossier _work en attendant.)"
+            )
+
         QMessageBox.information(self, "Bilan du traitement", message)
 
         if last_image and Path(last_image).exists():
@@ -1521,6 +1740,7 @@ class MainWindow(QMainWindow):
 
 
     def on_task_started(self):
+        self.retry_button.setEnabled(False)
         self.stop_button.setText("Arrêter la traduction")
         self.stop_button.setEnabled(True)
         self.stop_button.setVisible(True)
@@ -1529,6 +1749,7 @@ class MainWindow(QMainWindow):
 
     def on_task_ended(self):
         self.stop_button.setVisible(False)
+        self.retry_button.setEnabled(True)
 
 
 

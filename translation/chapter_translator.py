@@ -10,6 +10,8 @@ Principe
   pages entières (jamais au milieu d'une page). Chaque lot est enregistré
   sur disque dès qu'il est traduit : en cas d'arrêt, la reprise ne paie
   pas deux fois les lots déjà faits.
+- Un cache local (translation_cache.py) évite de redemander à l'IA un texte
+  déjà traduit (même texte, mêmes langues, même contexte, même fournisseur).
 - Les onomatopées et idéophones ne sont jamais traduits : l'IA les signale
   (« sfx ») et ils restent tels quels dans l'image.
 
@@ -29,6 +31,7 @@ from pathlib import Path
 
 from core.errors import TranslationCancelled
 from translation.ai_manager import get_ai_manager
+from translation.translation_cache import provider_fingerprint
 
 
 class ChapterTranslator:
@@ -42,12 +45,16 @@ class ChapterTranslator:
         self,
         ai_manager=None,
         max_tokens=DEFAULT_MAX_TOKENS,
-        cancel_check=None
+        cancel_check=None,
+        cache=None
     ):
 
         self.ai_manager = ai_manager or get_ai_manager()
         self.max_tokens = max_tokens
         self.cancel_check = cancel_check
+
+        # TranslationCache (facultatif) : traductions déjà obtenues
+        self.cache = cache
 
     # ------------------------------------------------------------------
     # Outils
@@ -436,16 +443,53 @@ ANSWER FORMAT:
         if not groups:
             return {}
 
-        batches = self.split_batches(groups)
+        results = {}
+        cache_keys = {}
+
+        # Textes déjà traduits : retrouvés localement, jamais redemandés
+        if self.cache is not None and self.cache.enabled:
+
+            provider = provider_fingerprint(self.ai_manager)
+            pending = []
+
+            for group in groups:
+
+                key = self.cache.make_key(
+                    group["text"],
+                    group.get("category"),
+                    source_language,
+                    target_language,
+                    context,
+                    provider
+                )
+
+                cache_keys[group["uid"]] = key
+
+                cached = self.cache.get(key)
+
+                if cached is not None:
+                    results[group["uid"]] = cached
+                else:
+                    pending.append(group)
+
+            if len(pending) != len(groups):
+                print(
+                    f"Cache de traduction : {len(groups) - len(pending)} "
+                    f"groupe(s) retrouvé(s) sur {len(groups)}.",
+                    flush=True
+                )
+
+            groups = pending
+
+        batches = self.split_batches(groups) if groups else []
 
         print(
-            f"Traduction du chapitre : {len(groups)} groupe(s), "
+            f"Traduction du chapitre : {len(groups)} groupe(s) à envoyer, "
             f"{len(batches)} requête(s) (budget "
             f"{self.effective_budget()} jetons).",
             flush=True
         )
 
-        results = {}
         previous_lines = []
 
         for index, batch in enumerate(batches, start=1):
@@ -491,6 +535,18 @@ ANSWER FORMAT:
                 )
 
             results.update(batch_results)
+
+            if self.cache is not None and self.cache.enabled:
+
+                for group in batch:
+
+                    key = cache_keys.get(group["uid"])
+
+                    if key is not None:
+                        self.cache.put(key, batch_results.get(group["uid"]))
+
+                # Enregistré lot par lot : une panne ne fait rien perdre
+                self.cache.save()
 
             for group in batch:
 

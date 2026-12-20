@@ -48,3 +48,7 @@ results/
 # Fournisseurs IA ajoutés depuis l'application (contient des clés API)
 providers.json
 providers.json.tmp
+
+# Cache local des traductions (généré par l'application)
+translation_cache.json
+translation_cache.json.tmp

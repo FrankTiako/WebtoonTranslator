@@ -31,7 +31,8 @@ def extract_pdf_pages(
     pdf_path,
     output_dir,
     target_width=1200,
-    progress_callback=None
+    progress_callback=None,
+    png_level=6
 ):
     """Convertit chaque page d'un PDF en image PNG.
 
@@ -40,6 +41,7 @@ def extract_pdf_pages(
                    même largeur même si les pages du PDF n'ont pas toutes
                    la même taille.
     progress_callback : fonction appelée avec (page_courante, total).
+    png_level : compression PNG de 0 à 9 (sans perte ; 1 = rapide).
 
     Retourne la liste des chemins des images, dans l'ordre des pages.
     """
@@ -73,7 +75,7 @@ def extract_pdf_pages(
                 image = bitmap.to_pil().convert("RGB")
 
                 image_path = output_dir / _page_name(index + 1, total)
-                image.save(image_path)
+                image.save(image_path, compress_level=png_level)
 
                 image_paths.append(image_path)
 
@@ -89,7 +91,8 @@ def extract_pdf_pages(
     return image_paths
 
 
-def extract_cbz_pages(cbz_path, output_dir, progress_callback=None):
+def extract_cbz_pages(cbz_path, output_dir, progress_callback=None,
+                      png_level=6):
     """Extrait les images d'un CBZ (ou d'un ZIP d'images).
 
     Les fichiers ne sont pas extraits avec extractall : chaque image est
@@ -134,7 +137,7 @@ def extract_cbz_pages(cbz_path, output_dir, progress_callback=None):
             image = image.convert("RGB")
 
             image_path = output_dir / _page_name(index, total)
-            image.save(image_path)
+            image.save(image_path, compress_level=png_level)
 
             image_paths.append(image_path)
 
@@ -148,7 +151,8 @@ def extract_document_pages(
     document_path,
     output_dir,
     target_width=1200,
-    progress_callback=None
+    progress_callback=None,
+    png_level=6
 ):
     """Point d'entrée unique : choisit la méthode selon l'extension."""
 
@@ -159,14 +163,16 @@ def extract_document_pages(
             document_path,
             output_dir,
             target_width=target_width,
-            progress_callback=progress_callback
+            progress_callback=progress_callback,
+            png_level=png_level
         )
 
     if suffix in {".cbz", ".zip"}:
         return extract_cbz_pages(
             document_path,
             output_dir,
-            progress_callback=progress_callback
+            progress_callback=progress_callback,
+            png_level=png_level
         )
 
     raise ValueError(f"Format de document non pris en charge : {suffix}")
