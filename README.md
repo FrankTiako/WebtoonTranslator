@@ -100,3 +100,18 @@ WebtoonTranslator is under active development. Some features and components may 
 ## License
 
 MIT LICENCE.
+
+## Tests
+
+```bash
+pip install -r requirements-dev.txt
+python -m pytest
+```
+
+Les tests n'utilisent ni PaddleOCR, ni IA, ni réseau.
+
+## Corriger une bulle
+
+Après une traduction, « Corriger des bulles » ouvre le dossier `_edition`
+de la destination : texte et taille de police modifiables, puis recréation
+du CBZ / PDF. Le journal des erreurs est dans `logs/`.

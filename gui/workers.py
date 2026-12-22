@@ -1,15 +1,21 @@
 import json
 import shutil
+import tempfile
 import threading
 from pathlib import Path
 from queue import Queue
 
 from PySide6.QtCore import QThread, Signal
 
+from core import edit_project
+from core.app_logging import log
 from core.chapter_job import ChapterJob
+from core.eta import EtaEstimator
+from core.image_io import DEFAULT_IMAGE_QUALITY
 from core.pipeline import TranslationPipeline, TranslationCancelled
 from documents.exporter import export_document
-from documents.pdf_extractor import extract_document_pages
+from documents.listing import list_chapters, list_images
+from documents.pdf_extractor import extract_document_pages, extract_single_page
 from documents.quality import DEFAULT_QUALITY, get_quality
 
 
@@ -62,6 +68,12 @@ class TranslationWorker(QThread):
     retry_finished_signal = Signal(int, int, str, str)
     # nombre de traductions gardées dans le cache local
     cache_info_signal = Signal(int)
+    # secondes restantes estimées (-1 = inconnu)
+    eta_signal = Signal(float)
+    # page d'origine, page traduite (aperçu d'une seule page)
+    preview_finished_signal = Signal(str, str)
+    # dossier du dernier projet dont les bulles sont corrigeables
+    project_ready_signal = Signal(str)
 
     def __init__(
         self,
@@ -69,9 +81,18 @@ class TranslationWorker(QThread):
         font_size=20,
         font_size_mode="automatic",
         quality=DEFAULT_QUALITY,
-        cache_enabled=True
+        cache_enabled=True,
+        image_format="png",
+        image_quality=DEFAULT_IMAGE_QUALITY,
+        keep_edit=True
     ):
         super().__init__()
+
+        self.image_format = image_format
+        self.image_quality = image_quality
+        self.keep_edit = keep_edit
+        self.eta = EtaEstimator()
+        self.preview_dir = None
 
         self.font_path = font_path
         self.font_size = font_size
@@ -112,6 +133,75 @@ class TranslationWorker(QThread):
 
     def clear_cache(self):
         self.tasks.put(("cache_clear", None, None, None, None))
+
+    def update_output_options(self, image_format, image_quality, keep_edit):
+        self.tasks.put((
+            "output_options",
+            (image_format, image_quality, keep_edit),
+            None, None, None
+        ))
+
+    def submit_preview(self, kind, path, page, source_language,
+                       target_language):
+        """Traduit UNE page, dans un dossier temporaire."""
+        self.tasks.put((
+            "preview",
+            {"kind": kind, "path": path, "page": page},
+            source_language,
+            target_language,
+            None
+        ))
+
+    def _job_options(self, project_dir, image_format=None,
+                     keep_originals=False):
+        """Arguments communs à tous les ChapterJob."""
+        return {
+            "image_format": image_format or self.image_format,
+            "edit_dir": project_dir if self.keep_edit else None,
+            "keep_originals": keep_originals
+        }
+
+    def _announce_project(self, project_dir):
+        if self.keep_edit and edit_project.list_pages(project_dir):
+            self.project_ready_signal.emit(str(project_dir))
+
+    def _run_preview(self, data, source_language, target_language):
+
+        self.preview_dir = self.preview_dir or tempfile.TemporaryDirectory()
+        folder = Path(self.preview_dir.name)
+        shutil.rmtree(folder, ignore_errors=True)
+        folder.mkdir(parents=True)
+
+        path, number = data["path"], data["page"]
+
+        if data["kind"] == "document":
+            page = extract_single_page(
+                path, number, folder / "source", self.quality["pdf_width"]
+            )
+        elif data["kind"] == "image":
+            page = Path(path)
+        else:
+            if data["kind"] == "batch":
+                chapters = list_chapters(path)
+                images = chapters[0] if chapters else []
+            else:
+                images = list_images(path)
+
+            if not images:
+                raise ValueError("Aucune image compatible trouvée.")
+
+            page = images[min(max(number, 1), len(images)) - 1]
+
+        self.status_signal.emit("Aperçu en cours...")
+
+        result = self.pipeline.process_image(
+            page,
+            source_language=source_language,
+            target_language=target_language,
+            output_dir=folder / "result"
+        )
+
+        self.preview_finished_signal.emit(str(page), str(result))
 
     def submit_retry(self, source_language, target_language):
         """Relance uniquement les pages en échec du dernier travail."""
@@ -287,6 +377,7 @@ class TranslationWorker(QThread):
                 state_dir = entry["output_dir"] / RESUME_DIRNAME
 
             self.resume_possible = True
+            self.eta.start()
 
             job = ChapterJob(
                 self.pipeline,
@@ -300,6 +391,11 @@ class TranslationWorker(QThread):
                     count,
                     on_progress,
                     label
+                ),
+                **self._job_options(
+                    entry["project_dir"],
+                    entry["image_format"],
+                    keep_originals=is_document
                 )
             )
 
@@ -321,18 +417,29 @@ class TranslationWorker(QThread):
 
             if is_document:
 
+                # Les pages corrigées remplacent les copies d'origine
+                by_stem = {Path(p).stem: p for p in result["images"]}
+                entry["final_images"] = [
+                    by_stem.get(Path(p).stem, p) for p in entry["final_images"]
+                ]
+
+                if self.keep_edit:
+                    edit_project.save_project_info(
+                        entry["project_dir"],
+                        entry["final_images"],
+                        entry["output_format"],
+                        entry["output_base"],
+                        title=entry["title"],
+                        language=entry["language"]
+                    )
+
                 # Le fichier final est recréé avec les pages corrigées
                 if entry["output_format"] != "images":
 
                     self.status_signal.emit(f"{label}Création du fichier...")
 
-                    final_images = [
-                        entry["output_dir"] / f"{page.stem}.png"
-                        for page in entry["all_pages"]
-                    ]
-
                     export_document(
-                        final_images,
+                        entry["final_images"],
                         entry["output_base"],
                         entry["output_format"],
                         title=entry["title"],
@@ -348,6 +455,8 @@ class TranslationWorker(QThread):
                 updated = dict(entry)
                 updated["pages"] = remaining
                 new_plan.append(updated)
+
+            self._announce_project(entry["project_dir"])
 
             done_before += count
 
@@ -387,6 +496,9 @@ class TranslationWorker(QThread):
         """
 
         def callback(done, total_units, phase, current, count, last):
+
+            remaining = self.eta.update(phase, current, count)
+            self.eta_signal.emit(-1.0 if remaining is None else remaining)
 
             if phase == "load_ocr":
                 self.status_signal.emit(
@@ -514,10 +626,25 @@ class TranslationWorker(QThread):
         pages_dir = work_dir / "pages"
         state_dir = work_dir / "state"
 
+        project_dir = output_dir / "_edition" / name
+
+        # Nouveau travail (pas une reprise) : on oublie les anciennes bulles
+        if self.keep_edit and not state_dir.exists():
+            shutil.rmtree(project_dir, ignore_errors=True)
+
         if output_format == "images":
             translated_dir = output_dir / name
+        elif self.keep_edit:
+            # Gardées pour pouvoir recréer le fichier après correction
+            translated_dir = project_dir / "translated"
         else:
             translated_dir = work_dir / "translated"
+
+        # Un PDF ne sait pas intégrer le WebP sans le gonfler : JPEG
+        image_format = self.image_format
+
+        if output_format == "pdf" and image_format == "webp":
+            image_format = "jpg"
 
         finished = False
 
@@ -541,6 +668,7 @@ class TranslationWorker(QThread):
 
             # 2. OCR, traduction du chapitre entier, rendu
             self.resume_possible = True
+            self.eta.start()
 
             job = ChapterJob(
                 self.pipeline,
@@ -554,6 +682,9 @@ class TranslationWorker(QThread):
                     total,
                     on_progress,
                     prefix
+                ),
+                **self._job_options(
+                    project_dir, image_format, keep_originals=True
                 )
             )
 
@@ -590,6 +721,17 @@ class TranslationWorker(QThread):
 
             self.resume_possible = False
 
+            if self.keep_edit:
+                edit_project.save_project_info(
+                    project_dir,
+                    final_images,
+                    output_format,
+                    output_dir / name,
+                    title=source.stem,
+                    language=LANGUAGE_CODES.get(target_language)
+                )
+                self._announce_project(project_dir)
+
             retry = None
 
             if failed_pages:
@@ -600,7 +742,9 @@ class TranslationWorker(QThread):
                     "kind": "document",
                     "name": name,
                     "pages": list(failed_pages),
-                    "all_pages": list(pages),
+                    "final_images": list(final_images),
+                    "project_dir": project_dir,
+                    "image_format": image_format,
                     "output_dir": translated_dir,
                     "output_base": output_dir / name,
                     "output_format": output_format,
@@ -703,6 +847,7 @@ class TranslationWorker(QThread):
                 )
 
                 print(f"ERREUR sur le document {source} : {error}", flush=True)
+                log.error("Document en échec : %s", source, exc_info=True)
 
                 continue
 
@@ -754,6 +899,7 @@ class TranslationWorker(QThread):
             self.ready_signal.emit()
 
         except Exception as error:
+            log.error("Initialisation impossible", exc_info=True)
             self.error_signal.emit(str(error))
             return
 
@@ -767,7 +913,7 @@ class TranslationWorker(QThread):
             task_type, data, source_language, target_language, output_dir = task
 
             is_job = task_type in {
-                "single", "chapter", "batch", "documents", "retry"
+                "single", "chapter", "batch", "documents", "retry", "preview"
             }
 
             if is_job:
@@ -776,9 +922,11 @@ class TranslationWorker(QThread):
                 self.cancel_note = ""
                 self.resume_possible = False
                 self.task_started_signal.emit()
+                self.eta.start()
+                self.pipeline.image_quality = self.image_quality
 
                 # Un nouveau travail remplace la liste des pages à relancer
-                if task_type != "retry":
+                if task_type not in ("retry", "preview"):
                     self.retry_plan = []
                     self.failures_signal.emit(0)
 
@@ -797,6 +945,13 @@ class TranslationWorker(QThread):
                 elif task_type == "font_size_mode":
                     self.pipeline.text_renderer.font_size_mode = data
                     self.font_size_mode = data
+
+                elif task_type == "output_options":
+                    (self.image_format, self.image_quality,
+                     self.keep_edit) = data
+
+                elif task_type == "preview":
+                    self._run_preview(data, source_language, target_language)
 
                 elif task_type == "quality":
                     self.quality = get_quality(data)
@@ -818,8 +973,11 @@ class TranslationWorker(QThread):
                         data,
                         source_language=source_language,
                         target_language=target_language,
-                        output_dir=output_dir
+                        output_dir=output_dir,
+                        **self._job_options(Path(output_dir) / "_edition")
                     )
+
+                    self._announce_project(Path(output_dir) / "_edition")
 
                     self.completed_images += 1
                     self.finished_signal.emit(str(result))
@@ -844,7 +1002,8 @@ class TranslationWorker(QThread):
                             source_language,
                             total,
                             on_chapter_progress
-                        )
+                        ),
+                        **self._job_options(Path(output_dir) / "_edition")
                     )
 
                     result = job.run()
@@ -854,8 +1013,11 @@ class TranslationWorker(QThread):
                     self._set_retry_plan([{
                         "kind": "chapter",
                         "pages": list(result["failed_pages"]),
-                        "output_dir": Path(output_dir)
+                        "output_dir": Path(output_dir),
+                        "project_dir": Path(output_dir) / "_edition",
+                        "image_format": self.image_format
                     }])
+                    self._announce_project(Path(output_dir) / "_edition")
                     self._emit_cache_info()
 
                     failed = result["failed"]
@@ -928,6 +1090,11 @@ class TranslationWorker(QThread):
 
                             self.resume_possible = True
 
+                            self.eta.start(
+                                total_images - already_processed
+                                - chapter_total
+                            )
+
                             job = ChapterJob(
                                 self.pipeline,
                                 chapter_images,
@@ -940,6 +1107,9 @@ class TranslationWorker(QThread):
                                     chapter_total,
                                     on_batch_progress,
                                     label
+                                ),
+                                **self._job_options(
+                                    chapter_output_dir / "_edition"
                                 )
                             )
 
@@ -967,6 +1137,10 @@ class TranslationWorker(QThread):
                             )
 
                             processed_images += chapter_total
+                            log.error(
+                                "Chapitre %s en échec", chapter_index,
+                                exc_info=True
+                            )
 
                             continue
 
@@ -976,8 +1150,11 @@ class TranslationWorker(QThread):
                         batch_retry_plan.append({
                             "kind": "chapter",
                             "pages": list(result["failed_pages"]),
-                            "output_dir": chapter_output_dir
+                            "output_dir": chapter_output_dir,
+                            "project_dir": chapter_output_dir / "_edition",
+                            "image_format": self.image_format
                         })
+                        self._announce_project(chapter_output_dir / "_edition")
 
                         total_successful_images += chapter_successful
                         total_failed_images += len(chapter_failed)
@@ -1045,6 +1222,8 @@ class TranslationWorker(QThread):
                 self.cancelled_signal.emit(message)
 
             except Exception as error:
+
+                log.error("Travail « %s » en échec", task_type, exc_info=True)
 
                 message = str(error)
 

@@ -22,7 +22,10 @@ import os
 import shutil
 from pathlib import Path
 
+from core import edit_project
+from core.app_logging import log
 from core.errors import TranslationCancelled
+from core.image_io import output_suffix
 
 STATE_VERSION = 1
 
@@ -74,9 +77,17 @@ class ChapterJob:
         target_language,
         state_dir=None,
         context=None,
-        progress_callback=None
+        progress_callback=None,
+        image_format="png",
+        edit_dir=None,
+        keep_originals=False
     ):
         """
+        image_format      : "png", "jpg" ou "webp".
+        edit_dir          : dossier des données de correction des bulles
+                            (None = pas de correction possible ensuite).
+        keep_originals    : copier les pages d'origine dans edit_dir (quand
+                            elles sont temporaires : PDF / CBZ).
         state_dir         : dossier de l'état de reprise (None = pas de
                             reprise, tout reste en mémoire).
         progress_callback : fonction appelée avec
@@ -94,6 +105,9 @@ class ChapterJob:
         self.state_dir = Path(state_dir) if state_dir else None
         self.context = context
         self.progress_callback = progress_callback
+        self.image_format = image_format
+        self.edit_dir = Path(edit_dir) if edit_dir else None
+        self.keep_originals = keep_originals
 
         self.rendered = {}
 
@@ -303,6 +317,7 @@ class ChapterJob:
                 failed_pages[path.name] = path
 
                 print(f"ERREUR OCR sur {path} : {error}", flush=True)
+                log.error("OCR en échec sur %s", path, exc_info=True)
 
             done_units += 1
 
@@ -363,7 +378,10 @@ class ChapterJob:
             self._check_cancel()
 
             path = page["path"]
-            final_path = self.output_dir / f"{path.stem}.png"
+            suffix = output_suffix(
+                self.image_format, page["width"], page["height"]
+            )
+            final_path = self.output_dir / f"{path.stem}{suffix}"
 
             try:
 
@@ -376,6 +394,12 @@ class ChapterJob:
                 )
 
                 if not already_done:
+
+                    if final_path.resolve() == path.resolve():
+                        raise ValueError(
+                            "La destination écraserait l'image d'origine : "
+                            "choisissez un autre dossier."
+                        )
 
                     translations = {}
 
@@ -396,7 +420,7 @@ class ChapterJob:
                         translations
                     )
 
-                    temporary = self.output_dir / f"{path.stem}.tmp.png"
+                    temporary = self.output_dir / f"{path.stem}.tmp{suffix}"
 
                     try:
                         pipeline.render_page(path, render_items, temporary)
@@ -407,6 +431,17 @@ class ChapterJob:
                             temporary.unlink()
 
                     self._remove_original_copy(path, final_path)
+
+                    if self.edit_dir:
+                        edit_project.save_page(
+                            self.edit_dir,
+                            path,
+                            final_path,
+                            page["items"],
+                            page["groups"],
+                            translations,
+                            copy_original=self.keep_originals
+                        )
 
                     self.rendered[path.name] = final_path.name
                     self._save_state()
@@ -436,6 +471,7 @@ class ChapterJob:
                 failed_pages[path.name] = path
 
                 print(f"ERREUR sur {path} : {error}", flush=True)
+                log.error("Page en échec : %s", path, exc_info=True)
 
             done_units += 1
 

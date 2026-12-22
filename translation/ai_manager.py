@@ -27,6 +27,7 @@ from pathlib import Path
 
 from dotenv import load_dotenv
 
+from core.app_logging import log
 from core.errors import TranslationCancelled
 
 
@@ -413,6 +414,7 @@ class AIManager:
                 return result
 
             errors.append(error_message)
+            log.warning("Fournisseur IA en échec : %s", error_message)
             print(error_message, flush=True)
 
             if index < len(queue) - 1:

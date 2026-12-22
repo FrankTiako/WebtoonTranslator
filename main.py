@@ -2,10 +2,13 @@
 import sys
 
 from PySide6.QtWidgets import QApplication
+from core.app_logging import setup_logging
 from gui.main_window import MainWindow
 
 
 def main():
+
+    setup_logging()
 
     app = QApplication(sys.argv)
 

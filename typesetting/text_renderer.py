@@ -1,6 +1,7 @@
 import numpy as np
 from PIL import Image, ImageDraw
 
+from core.image_io import DEFAULT_IMAGE_QUALITY, save_image
 from typesetting.font_manager import FontManager
 
 
@@ -28,6 +29,9 @@ class TextRenderer:
         # deux groupes voisins, en multiples de la taille de police.
         self.unify_bubble_font = unify_bubble_font
         self.bubble_gap_ratio = bubble_gap_ratio
+
+        # Textes du dernier rendu qui ne tenaient pas dans leur zone
+        self.last_skipped = []
 
     def wrap_text(self, text, font, max_width, draw):
 
@@ -240,7 +244,9 @@ class TextRenderer:
     def _unify_bubble_sizes(self, units, draw):
         """Applique à chaque bulle la plus petite taille de ses groupes."""
 
-        sizable = [u for u in units if u["size"]]
+        sizable = [
+            u for u in units if u["size"] and not u.get("locked")
+        ]
 
         parent = list(range(len(sizable)))
 
@@ -291,8 +297,11 @@ class TextRenderer:
         output_path,
         padding=2,
         min_font_size=7,
-        original_image_path=None
+        original_image_path=None,
+        quality=DEFAULT_IMAGE_QUALITY
     ):
+
+        self.last_skipped = []
 
         image = self._as_rgb_image(image_path)
 
@@ -375,7 +384,11 @@ class TextRenderer:
             if box_width <= 0 or box_height <= 0:
                 continue
 
-            if self.font_size_mode == "manual":
+            override = item.get("font_size_override")
+
+            if override:
+                font_size = max(min_font_size, int(override))
+            elif self.font_size_mode == "manual":
                 font_size = max(min_font_size, int(self.font_size))
             else:
                 font_size = max(min_font_size, int(box_height * 1.0))
@@ -391,6 +404,7 @@ class TextRenderer:
 
             if font is None:
                 print(f"Texte ignoré : {text} (zone trop petite)")
+                self.last_skipped.append(text)
                 continue
 
             units.append({
@@ -401,7 +415,8 @@ class TextRenderer:
                 "box_height": box_height,
                 "font": font,
                 "lines": lines,
-                "size": self._font_size_of(font)
+                "size": self._font_size_of(font),
+                "locked": bool(override)
             })
 
         # --- Passe 2 : même taille pour toutes les parties d'une bulle -
@@ -438,9 +453,8 @@ class TextRenderer:
 
                 current_y += line_height
 
-        image.save(
-            output_path,
-            compress_level=self.png_compress_level
+        save_image(
+            image, output_path, quality, self.png_compress_level
         )
 
         print(f"{len(units)} texte(s) inséré(s).")

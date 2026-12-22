@@ -1,10 +1,9 @@
 from collections import Counter, OrderedDict
 from pathlib import Path
 
-import cv2
-from PIL import Image
-
+from core import rendering
 from core.errors import TranslationCancelled  # noqa: F401  (ré-exportée)
+from core.image_io import DEFAULT_IMAGE_QUALITY
 from core.text_processor import TextProcessor
 from cleaning.mask_generator import MaskGenerator
 from ocr.detector import TextDetector
@@ -41,6 +40,9 @@ class TranslationPipeline:
         # Fonction sans argument, renvoie True si l'arrêt est demandé
         # (branchée par le worker)
         self.cancel_check = None
+
+        # Qualité des pages enregistrées en JPEG / WebP
+        self.image_quality = DEFAULT_IMAGE_QUALITY
 
         # Un détecteur OCR par langue source, créé à la première demande
         self._detectors = {}
@@ -216,108 +218,24 @@ class TranslationPipeline:
         return groups
 
     # ------------------------------------------------------------------
-    # 3. Application des traductions aux fragments
+    # 3 et 4. Traductions appliquées, effacement + insertion du texte
     # ------------------------------------------------------------------
     def build_render_items(self, items, groups, translations):
-        """translations : {gid: texte traduit}.
 
-        Seuls les groupes traduits sont renvoyés : le reste (onomatopées,
-        lignes que l'IA a oubliées) n'est ni masqué ni redessiné.
-        """
+        return rendering.build_render_items(items, groups, translations)
 
-        items_by_id = {item["id"]: item for item in items}
-
-        render_items = []
-
-        for group in groups:
-
-            text = translations.get(group["gid"])
-
-            if not text:
-                continue
-
-            fragments = sorted(
-                (items_by_id[item_id] for item_id in group["item_ids"]),
-                key=lambda item: item.get(
-                    "reading_order",
-                    item.get("id", 0)
-                )
-            )
-
-            for position, fragment in enumerate(fragments):
-
-                entry = dict(fragment)
-
-                entry["linguistic_group_id"] = group["gid"]
-                entry["group_translated_text"] = text
-                entry["translated_text"] = text if position == 0 else ""
-                entry["linguistic_bounds"] = dict(group["bounds"])
-                entry["status"] = "translated"
-
-                render_items.append(entry)
-
-        return render_items
-
-    # ------------------------------------------------------------------
-    # 4. Effacement + insertion du texte
-    # ------------------------------------------------------------------
     def render_page(self, image_path, render_items, output_path):
-        """Écrit l'image finale dans output_path (extension .png)."""
+        """Écrit l'image finale (format selon l'extension)."""
 
-        image_path = Path(image_path)
-        output_path = Path(output_path)
-        output_path.parent.mkdir(parents=True, exist_ok=True)
-
-        # Rien à remplacer : l'image est conservée telle quelle
-        if not render_items:
-
-            image = cv2.imread(str(image_path))
-
-            if image is None:
-                raise ValueError(
-                    f"Impossible de charger l'image : {image_path}"
-                )
-
-            if not cv2.imwrite(str(output_path), image):
-                raise RuntimeError(
-                    f"Impossible d'enregistrer l'image : {output_path}"
-                )
-
-            return output_path
-
-        original_bgr, mask = self.mask_generator.generate_mask(
+        return rendering.render_page(
             image_path,
-            render_items
-        )
-
-        if mask.any():
-            cleaned_bgr = cv2.inpaint(
-                original_bgr,
-                mask,
-                1,
-                cv2.INPAINT_TELEA
-            )
-        else:
-            cleaned_bgr = original_bgr
-
-        self._check_cancel()
-
-        cleaned_image = Image.fromarray(
-            cv2.cvtColor(cleaned_bgr, cv2.COLOR_BGR2RGB)
-        )
-
-        original_image = Image.fromarray(
-            cv2.cvtColor(original_bgr, cv2.COLOR_BGR2RGB)
-        )
-
-        self.text_renderer.render(
-            cleaned_image,
             render_items,
             output_path,
-            original_image_path=original_image
+            self.mask_generator,
+            self.text_renderer,
+            quality=self.image_quality,
+            check_cancel=self._check_cancel
         )
-
-        return output_path
 
     # ------------------------------------------------------------------
     # Image seule : même chaîne que pour un chapitre (1 page, 1 requête)
@@ -328,7 +246,8 @@ class TranslationPipeline:
         context=None,
         source_language="English",
         target_language="German",
-        output_dir="results"
+        output_dir="results",
+        **job_options
     ):
 
         from core.chapter_job import ChapterJob
@@ -340,7 +259,8 @@ class TranslationPipeline:
             source_language,
             target_language,
             state_dir=None,
-            context=context
+            context=context,
+            **job_options
         )
 
         result = job.run()

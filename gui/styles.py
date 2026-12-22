@@ -356,7 +356,7 @@ QPushButton#SwapButton:hover {
 
 /* ---------- Champs ---------- */
 
-QComboBox, QLineEdit {
+QComboBox, QLineEdit, QPlainTextEdit {
     background-color: $input;
     border: 2px solid $border;
     border-radius: 9px;
@@ -382,6 +382,11 @@ QComboBox QAbstractItemView {
     selection-background-color: $accent;
     selection-color: $on_accent;
     outline: none;
+}
+
+QCheckBox {
+    color: $text;
+    spacing: 8px;
 }
 
 QListWidget {

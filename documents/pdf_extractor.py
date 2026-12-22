@@ -91,6 +91,16 @@ def extract_pdf_pages(
     return image_paths
 
 
+def _is_page(name):
+    """Une entrée d'archive est-elle une page à traduire ?"""
+    return (
+        not name.endswith("/")
+        and Path(name).suffix.lower() in IMAGE_EXTENSIONS
+        and not Path(name).name.startswith(".")
+        and "__MACOSX" not in name
+    )
+
+
 def extract_cbz_pages(cbz_path, output_dir, progress_callback=None,
                       png_level=6):
     """Extrait les images d'un CBZ (ou d'un ZIP d'images).
@@ -113,12 +123,8 @@ def extract_cbz_pages(cbz_path, output_dir, progress_callback=None,
     with zipfile.ZipFile(cbz_path) as archive:
 
         members = [
-            info.filename
-            for info in archive.infolist()
-            if not info.is_dir()
-            and Path(info.filename).suffix.lower() in IMAGE_EXTENSIONS
-            and not Path(info.filename).name.startswith(".")
-            and "__MACOSX" not in info.filename
+            info.filename for info in archive.infolist()
+            if _is_page(info.filename)
         ]
 
         members.sort(key=_natural_sort_key)
@@ -176,3 +182,50 @@ def extract_document_pages(
         )
 
     raise ValueError(f"Format de document non pris en charge : {suffix}")
+
+
+def extract_single_page(document_path, number, output_dir, target_width=1200):
+    """Extrait la page `number` (à partir de 1) pour l'aperçu.
+
+    Un numéro trop grand donne la dernière page. Retourne le chemin.
+    """
+    document_path = Path(document_path)
+    output_dir = Path(output_dir)
+    output_dir.mkdir(parents=True, exist_ok=True)
+    image_path = output_dir / "apercu.png"
+
+    if document_path.suffix.lower() == ".pdf":
+        pdf = pdfium.PdfDocument(str(document_path))
+
+        try:
+            if len(pdf) == 0:
+                raise ValueError(f"PDF vide : {document_path}")
+
+            page = pdf[min(max(number, 1), len(pdf)) - 1]
+
+            try:
+                width = page.get_width()
+                scale = target_width / width if width else 2
+                page.render(scale=scale).to_pil().convert("RGB").save(image_path)
+            finally:
+                page.close()
+        finally:
+            pdf.close()
+
+        return image_path
+
+    with zipfile.ZipFile(document_path) as archive:
+        members = sorted(
+            (name for name in archive.namelist() if _is_page(name)),
+            key=_natural_sort_key
+        )
+
+        if not members:
+            raise ValueError(f"Aucune image trouvée dans : {document_path}")
+
+        member = members[min(max(number, 1), len(members)) - 1]
+
+        with archive.open(member) as file:
+            Image.open(file).convert("RGB").save(image_path)
+
+    return image_path

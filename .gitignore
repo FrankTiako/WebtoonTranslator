@@ -52,3 +52,6 @@ providers.json.tmp
 # Cache local des traductions (généré par l'application)
 translation_cache.json
 translation_cache.json.tmp
+
+# Journal des erreurs
+logs/
