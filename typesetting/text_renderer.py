@@ -78,55 +78,100 @@ class TextRenderer:
 
         return Image.open(source).convert("RGB")
 
-    def detect_text_color(self, image, bounds):
+    @staticmethod
+    def _luminance(color):
+        def channel(value):
+            value /= 255
+            if value <= 0.04045:
+                return value / 12.92
+            return ((value + 0.055) / 1.055) ** 2.4
+
+        r, g, b = (channel(float(v)) for v in color)
+        return 0.2126 * r + 0.7152 * g + 0.0722 * b
+
+    @classmethod
+    def _contrast(cls, a, b):
+        high, low = sorted(
+            (cls._luminance(a), cls._luminance(b)), reverse=True
+        )
+        return (high + 0.05) / (low + 0.05)
+
+    def detect_text_colors(self, image, boxes, margin=4):
+        """Retourne (couleur du texte, couleur du contour).
+
+        boxes : liste de (x_min, y_min, x_max, y_max), une par ligne OCR.
+        Le fond est mesuré juste autour de chaque ligne ; le texte est
+        formé des pixels les plus éloignés de ce fond.
+        """
+        black, white = (0, 0, 0), (255, 255, 255)
+
         if image is None:
-            return (0, 0, 0)
+            return black, white
 
-        x_min, y_min, x_max, y_max = map(int, bounds)
+        letters, backgrounds = [], []
 
-        crop = image.crop((
-            max(0, x_min),
-            max(0, y_min),
-            min(image.width, x_max),
-            min(image.height, y_max)
-        )).convert("RGB")
+        for x_min, y_min, x_max, y_max in boxes:
 
-        pixels = np.asarray(crop, dtype=np.int32).reshape(-1, 3)
+            left = max(0, int(x_min) - margin)
+            top = max(0, int(y_min) - margin)
+            right = min(image.width, int(x_max) + margin)
+            bottom = min(image.height, int(y_max) + margin)
 
-        if pixels.size == 0:
-            return (0, 0, 0)
+            if right - left <= 2 * margin or bottom - top <= 2 * margin:
+                continue
 
-        # Les grandes zones sont échantillonnées : la couleur dominante
-        # ne change pas, le calcul est beaucoup plus court.
-        step = max(1, len(pixels) // 200_000)
-        pixels = pixels[::step]
+            area = np.asarray(
+                image.crop((left, top, right, bottom)).convert("RGB"),
+                dtype=np.float32
+            )
 
-        # Estimer la couleur du fond (médiane de chaque canal)
-        background = np.median(pixels, axis=0)
+            ring = np.ones(area.shape[:2], dtype=bool)
+            ring[margin:-margin, margin:-margin] = False
 
-        # Isoler les pixels suffisamment différents du fond
-        distances = np.sqrt(((pixels - background) ** 2).sum(axis=1))
-        candidates = pixels[distances > 60]
+            background = np.median(area[ring], axis=0)
+            backgrounds.append(background)
 
-        if len(candidates) == 0:
-            return (0, 0, 0)
+            inside = area[margin:-margin, margin:-margin].reshape(-1, 3)
+            distances = np.sqrt(((inside - background) ** 2).sum(axis=1))
 
-        quantized = (candidates // 16) * 16
+            # Seuil relatif : écarte les contours, halos et ombres,
+            # moins contrastés que les lettres elles-mêmes.
+            threshold = max(60.0, 0.7 * np.percentile(distances, 95))
+            letters.append(inside[distances >= threshold])
 
-        packed = (
-            (quantized[:, 0] << 16)
-            | (quantized[:, 1] << 8)
-            | quantized[:, 2]
+        if not backgrounds:
+            return black, white
+
+        background = tuple(
+            int(v) for v in np.median(np.array(backgrounds), axis=0)
+        )
+        readable = max(
+            (black, white),
+            key=lambda c: self._contrast(c, background)
         )
 
-        values, counts = np.unique(packed, return_counts=True)
-        best = int(values[counts.argmax()])
+        pixels = np.concatenate(letters)
+        color = readable
 
-        return (
-            (best >> 16) & 255,
-            (best >> 8) & 255,
-            best & 255
+        if len(pixels) >= 10:
+            color = tuple(int(v) for v in np.median(pixels, axis=0))
+
+            # Blancs et noirs légèrement grisés par l'anticrénelage
+            if min(color) >= 200:
+                color = white
+            elif max(color) <= 55:
+                color = black
+
+        # Garde-fou : jamais de texte illisible sur son fond
+        if self._contrast(color, background) < 3.0:
+            color = readable
+
+        outline = max(
+            (black, white),
+            key=lambda c: self._contrast(c, color)
         )
+
+        return color, outline
 
     def fit_text(
         self,
@@ -368,9 +413,27 @@ class TextRenderer:
                 y_min = min(point[1] for point in box)
                 y_max = max(point[1] for point in box)
 
-            text_color = self.detect_text_color(
+            # Les boîtes OCR de toutes les lignes du groupe
+            boxes = []
+
+            for other in items:
+
+                same = (
+                    other is item
+                    or (
+                        group_id is not None
+                        and other.get("linguistic_group_id") == group_id
+                    )
+                )
+
+                if same and other.get("box"):
+                    xs = [point[0] for point in other["box"]]
+                    ys = [point[1] for point in other["box"]]
+                    boxes.append((min(xs), min(ys), max(xs), max(ys)))
+
+            text_color, outline_color = self.detect_text_colors(
                 original_image,
-                (x_min, y_min, x_max, y_max)
+                boxes or [(x_min, y_min, x_max, y_max)]
             )
 
             x_min = max(0, int(x_min - padding))
@@ -410,6 +473,7 @@ class TextRenderer:
             units.append({
                 "text": text,
                 "color": text_color,
+                "outline": outline_color,
                 "x1": x_min, "y1": y_min, "x2": x_max, "y2": y_max,
                 "box_width": box_width,
                 "box_height": box_height,
@@ -448,7 +512,9 @@ class TextRenderer:
                     (x, current_y),
                     line,
                     fill=unit["color"],
-                    font=font
+                    font=font,
+                    stroke_width=max(1, round((unit["size"] or 14) / 14)),
+                    stroke_fill=unit["outline"]
                 )
 
                 current_y += line_height
